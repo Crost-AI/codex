@@ -2,6 +2,8 @@
 
 use codex_extension_api::ContentItemKind;
 use codex_extension_api::ContextualUserFragment;
+use codex_protocol::models::ContentItem;
+use codex_protocol::models::input_text;
 
 use crate::recall::CROST_MEMORY_CLOSE_TAG;
 use crate::recall::CROST_MEMORY_OPEN_TAG;
@@ -57,8 +59,8 @@ impl ContextualUserFragment for CrostMemoryFragment {
         (CROST_MEMORY_OPEN_TAG, CROST_MEMORY_CLOSE_TAG)
     }
 
-    fn body(&self) -> String {
-        self.body.clone()
+    fn body(&self) -> ContentItem {
+        input_text(self.body.clone())
     }
 }
 
@@ -67,6 +69,13 @@ mod tests {
     use super::*;
     use crate::recall::render_block;
     use pretty_assertions::assert_eq;
+
+    fn rendered_text(fragment: &CrostMemoryFragment) -> String {
+        match fragment.render() {
+            ContentItem::InputText { text } => text,
+            other => panic!("expected input text, got {other:?}"),
+        }
+    }
 
     #[test]
     fn render_round_trips_the_block_exactly() {
@@ -79,16 +88,16 @@ mod tests {
 
         let fragment = CrostMemoryFragment::from_block(&block);
 
-        assert_eq!(fragment.render(), block);
+        assert_eq!(rendered_text(&fragment), block);
         assert_eq!(fragment.role(), "user");
-        assert!(CrostMemoryFragment::matches_text(&fragment.render()));
+        assert!(CrostMemoryFragment::matches_text(&rendered_text(&fragment)));
     }
 
     #[test]
     fn unexpected_input_still_renders_verbatim() {
         let fragment = CrostMemoryFragment::from_block("plain text");
 
-        assert_eq!(fragment.render(), "plain text");
+        assert_eq!(rendered_text(&fragment), "plain text");
         assert_eq!(fragment.markers(), ("", ""));
     }
 

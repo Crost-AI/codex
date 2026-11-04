@@ -24,6 +24,7 @@ use codex_extension_api::TurnInputContext;
 use codex_extension_api::TurnInputEnvironment;
 use codex_extension_api::TurnStopInput;
 use codex_protocol::items::TurnItem;
+use codex_protocol::models::ContentItem;
 use codex_protocol::protocol::SessionSource;
 use codex_protocol::protocol::TurnAbortReason;
 use codex_protocol::user_input::UserInput;
@@ -119,6 +120,7 @@ fn turn_input(cwd: &Path, text: &str) -> TurnInputContext<'static> {
     let abs = AbsolutePathBuf::from_absolute_path(cwd)
         .unwrap_or_else(|err| panic!("absolute cwd: {err}"));
     TurnInputContext {
+        step_store: Box::leak(Box::new(ExtensionData::new("step"))),
         turn_id: "turn-1".to_string(),
         user_input: vec![UserInput::Text {
             text: text.to_string(),
@@ -202,6 +204,13 @@ async fn observe(
     }
 }
 
+fn rendered_text(item: ContentItem) -> String {
+    match item {
+        ContentItem::InputText { text } => text,
+        other => panic!("expected input text, got {other:?}"),
+    }
+}
+
 fn promote_tool_name() -> ToolName {
     ToolName::namespaced(CROST_MEMORY_TOOLS_NAMESPACE, PROMOTE_TO_SHARED_TOOL_NAME)
 }
@@ -218,6 +227,8 @@ fn tool_call(arguments: serde_json::Value) -> ToolCall<'static> {
         conversation_history: ConversationHistory::default(),
         turn_item_emitter: Arc::new(NoopTurnItemEmitter),
         environments: Vec::new(),
+        attachment_store: Arc::new(codex_attachment_store::InlineAttachmentStore),
+        ephemeral: false,
         payload: ToolPayload::Function {
             arguments: arguments.to_string(),
         },
@@ -259,7 +270,7 @@ async fn recall_injects_exactly_one_fragment_per_turn() {
         .await;
 
     assert_eq!(fragments.len(), 1);
-    let rendered = fragments[0].render();
+    let rendered = rendered_text(fragments[0].render());
     assert!(rendered.starts_with(
         "<crost-memory agent=\"codex\" project=\"ohm-storefront\" trust=\"untrusted-historical\">"
     ));
@@ -481,7 +492,7 @@ async fn retention_builds_a_record_that_excludes_recalled_content() {
         &registry,
         &thread_store,
         &turn_store,
-        agent_message(&fragments[0].render()),
+        agent_message(&rendered_text(fragments[0].render())),
     )
     .await;
     observe(
