@@ -29,8 +29,11 @@ use codex_protocol::protocol::SubAgentSource;
 use codex_protocol::protocol::ThreadSettingsOverrides;
 use codex_protocol::protocol::TurnEnvironmentRequests;
 use codex_protocol::protocol::TurnEnvironmentSelections;
+use codex_protocol::turn_input::AnnotatedResponseItem;
+use codex_protocol::turn_input::ResponseItemAnnotations;
 use codex_protocol::turn_input::TurnAttribution;
 use codex_protocol::user_input::UserInput;
+use core_test_support::ThreadIdle;
 use core_test_support::responses;
 use core_test_support::responses::ev_completed;
 use core_test_support::responses::ev_response_created;
@@ -308,6 +311,30 @@ async fn host_drain_allows_spawned_agent_input_but_not_automatic_work() -> anyho
             reason: NotSubmittedReason::ServerDraining
         },
     );
+    // A remote agent submission has not already been admitted by this host,
+    // even when its caller supplies parent lineage.
+    assert_eq!(
+        child
+            .start_or_steer_turn(
+                TurnInputRequest::new(TurnInput::InterAgentCommunication(
+                    InterAgentCommunication::new(
+                        AgentPath::root(),
+                        AgentPath::try_from("/root/worker").expect("valid agent path"),
+                        Vec::new(),
+                        "agent input while draining".to_string(),
+                        /*trigger_turn*/ true,
+                    ),
+                ))
+                .on_start(TurnStartOptions {
+                    parent_turn_id: Some("parent-turn".to_string()),
+                    ..Default::default()
+                }),
+            )
+            .await?,
+        TurnInputSubmission::NotSubmitted {
+            reason: NotSubmittedReason::ServerDraining
+        },
+    );
     assert!(matches!(
         child
             .start_or_steer_turn(user_message_request("delegated input").on_start(
@@ -433,6 +460,7 @@ async fn host_drain_closes_realtime_after_handoff_error() -> anyhow::Result<()> 
             realtime_end_instructions: None,
             prompt: Some(Some("backend prompt".to_string())),
             realtime_session_id: None,
+            voice_session_id: None,
             transport: None,
             version: None,
             voice: None,
@@ -993,8 +1021,11 @@ async fn recovery_preserves_durable_turn_attribution(
 #[tokio::test]
 async fn continue_turn_if_idle_starts_new_turn_with_internal_input() {
     let server = responses::start_mock_server().await;
+    let mut extensions = ExtensionRegistryBuilder::new();
+    extensions.thread_lifecycle_contributor(Arc::new(ThreadIdle));
     let test = test_codex()
         .with_model("gpt-5.6-sol")
+        .with_extensions(Arc::new(extensions.build()))
         .with_config(|config| {
             config
                 .features
@@ -1023,6 +1054,7 @@ async fn continue_turn_if_idle_starts_new_turn_with_internal_input() {
         matches!(event, EventMsg::TurnComplete(_))
     })
     .await;
+    ThreadIdle::wait(&test.codex).await;
     let mock = responses::mount_sse_once(&server, responses::sse_completed("continued")).await;
     let input = ContextualUserFragment::into(InternalModelContextFragment::new(
         InternalContextSource::from_static("daemon_recovery"),
@@ -1054,6 +1086,7 @@ async fn continue_turn_if_idle_starts_new_turn_with_internal_input() {
         matches!(event, EventMsg::TurnComplete(_))
     })
     .await;
+    ThreadIdle::wait(&test.codex).await;
     let request = mock.single_request();
     assert!(request.has_content_kinds(&["daemon_recovery.internal_context"]));
     let metadata: Value = serde_json::from_str(
@@ -1462,7 +1495,7 @@ async fn sampling_is_ready_for_daemon_recovery(
     .await;
     #[cfg(unix)]
     let remote = if executor == "remote" {
-        Some(super::multi_exec_server_sandbox::ExecServerProcess::start().await?)
+        Some(core_test_support::exec_server::ExecServerProcess::start().await?)
     } else {
         None
     };
@@ -1576,5 +1609,122 @@ async fn daemon_recovery_includes_local_environment_that_finished_starting() -> 
         matches!(event, EventMsg::TurnComplete(_))
     })
     .await;
+    Ok(())
+}
+
+/// Retention follows accepted outputs through idle submission, steering, and rollout storage.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tool_output_retention_is_submission_metadata() -> anyhow::Result<()> {
+    let (release, gate) = oneshot::channel();
+    let (server, _completions) = start_streaming_sse_server(vec![
+        vec![StreamingSseChunk {
+            gate: Some(gate),
+            body: responses::sse_completed("started"),
+        }],
+        vec![StreamingSseChunk {
+            gate: None,
+            body: responses::sse_completed("steered"),
+        }],
+        vec![StreamingSseChunk {
+            gate: None,
+            body: responses::sse_completed("idle"),
+        }],
+    ])
+    .await;
+    let mut extensions = ExtensionRegistryBuilder::new();
+    extensions.thread_lifecycle_contributor(Arc::new(ThreadIdle));
+    let test = test_codex()
+        .with_extensions(Arc::new(extensions.build()))
+        .build_with_streaming_server(&server)
+        .await?;
+    for (name, retain) in [("started", true), ("steered", true), ("ordinary", false)] {
+        let item = serde_json::from_value(serde_json::json!({
+            "type": "function_call_output", "name": name,
+            "namespace": "example", "output": "Inspect the failing tests.",
+        }))?;
+        let input = if retain {
+            TurnInput::AnnotatedResponseItem(AnnotatedResponseItem {
+                item,
+                annotations: ResponseItemAnnotations { retain },
+            })
+        } else {
+            TurnInput::ResponseItem(item)
+        };
+        let request = TurnInputRequest::new(input);
+        let submission = test.codex.start_or_steer_turn(request).await?;
+        if name == "started" {
+            assert!(matches!(submission, TurnInputSubmission::Started { .. }));
+            server.wait_for_request_count(/*count*/ 1).await;
+        } else {
+            assert!(matches!(submission, TurnInputSubmission::Steered { .. }));
+        }
+    }
+    release.send(()).expect("release active response");
+    wait_for_event(&test.codex, |event| {
+        matches!(event, EventMsg::TurnComplete(_))
+    })
+    .await;
+
+    ThreadIdle::wait(&test.codex).await;
+
+    let request = TurnInputRequest::new(TurnInput::AnnotatedResponseItem(AnnotatedResponseItem {
+        item: serde_json::from_value(serde_json::json!({
+            "type": "function_call_output", "name": "idle",
+            "namespace": "example", "output": "Report your findings.",
+        }))?,
+        annotations: ResponseItemAnnotations { retain: true },
+    }));
+    assert!(matches!(
+        test.codex.start_turn_if_idle(request).await?,
+        StartIfIdleSubmission::Started { .. }
+    ));
+    wait_for_event(&test.codex, |event| {
+        matches!(event, EventMsg::TurnComplete(_))
+    })
+    .await;
+    test.codex.shutdown_and_wait().await?;
+
+    let history = codex_rollout::RolloutRecorder::get_rollout_history(
+        &test.codex.rollout_path().expect("durable rollout"),
+    )
+    .await?;
+    let retained = history
+        .get_rollout_items()
+        .iter()
+        .filter_map(|item| {
+            let codex_history::RolloutItem::ResponseItem(envelope) = item else {
+                return None;
+            };
+            let codex_protocol::models::ResponseItem::FunctionCallOutput { name, .. } =
+                &envelope.item
+            else {
+                return None;
+            };
+            Some((
+                name.as_deref().unwrap(),
+                envelope
+                    .metadata
+                    .as_ref()
+                    .is_some_and(|metadata| metadata.client_authored),
+            ))
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        retained,
+        vec![
+            ("started", true),
+            ("steered", true),
+            ("ordinary", false),
+            ("idle", true)
+        ]
+    );
+    for request in server.requests().await {
+        let body: Value = serde_json::from_slice(&request)?;
+        for item in body["input"].as_array().unwrap() {
+            assert!(item.get("retain").is_none());
+            assert!(item.get("client_authored").is_none());
+        }
+    }
+    server.shutdown().await;
     Ok(())
 }

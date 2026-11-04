@@ -2,8 +2,8 @@
 //!
 //! A side conversation is an ephemeral fork used for a quick /side question while keeping the
 //! primary thread focused. This module owns the app-level lifecycle for those forks: switching into
-//! them, returning to their parent, and discarding them when normal thread navigation moves
-//! elsewhere. The fork receives hidden developer instructions that make inherited history reference
+//! them, returning to their parent, retaining them across normal navigation, and explicitly
+//! discarding them. The fork receives hidden developer instructions that make inherited history
 //! material only and steer the agent away from mutations unless the side conversation explicitly asks
 //! for them.
 
@@ -209,12 +209,21 @@ impl SideParentStatusChange {
     }
 }
 
+/// Transcript state retained while the other conversation is active.
+pub(super) struct SideCompanion {
+    pub(super) display: crate::app_event::CapturedSideDisplay,
+    pub(super) cells: Vec<Arc<dyn HistoryCell>>,
+    pub(super) view: crate::transcript_view::TranscriptView,
+}
+
 #[derive(Clone, Debug)]
 pub(super) struct SideThreadState {
     /// Thread to return to when the current side conversation is dismissed.
     pub(super) parent_thread_id: ThreadId,
     /// Parent-thread condition that changed while this side thread is visible.
     pub(super) parent_status: Option<SideParentStatus>,
+    /// A hidden pane keeps its child and parked display for the next focus switch.
+    pub(super) pane_open: bool,
 }
 
 impl SideThreadState {
@@ -222,11 +231,21 @@ impl SideThreadState {
         Self {
             parent_thread_id,
             parent_status: None,
+            pane_open: true,
         }
     }
 }
 
 impl App {
+    pub(super) async fn running_side_thread_id(&self) -> Option<ThreadId> {
+        for thread_id in self.side_threads.keys().copied() {
+            if self.active_turn_id_for_thread(thread_id).await.is_some() {
+                return Some(thread_id);
+            }
+        }
+        None
+    }
+
     pub(super) fn sync_side_thread_ui(&mut self) {
         let clear_side_ui = |chat_widget: &mut crate::chatwidget::ChatWidget| {
             chat_widget.set_side_conversation_context_label(/*label*/ None);
@@ -297,6 +316,41 @@ impl App {
         self.current_displayed_thread_id()
             .and_then(|thread_id| self.side_threads.get(&thread_id))
             .map(|state| state.parent_thread_id)
+    }
+
+    pub(super) fn side_retention_enabled(&self, tui: &tui::Tui) -> bool {
+        self.local_settings.workspace_enabled(&self.config) && tui.is_owned_screen()
+    }
+
+    pub(super) fn conversation_focus_available(&self, tui: &tui::Tui) -> bool {
+        self.side_retention_enabled(tui)
+            && self.overlay.is_none()
+            && self.chat_widget.no_modal_or_popup_active()
+    }
+
+    pub(super) fn main_composer_shortcut_available(&self) -> bool {
+        !self.reconnect.offline || self.active_side_parent_thread_id().is_none()
+    }
+
+    pub(super) fn switchable_side_child(&self) -> Option<ThreadId> {
+        if self.reconnect.offline {
+            return None;
+        }
+        self.side_pair_key(self.current_displayed_thread_id()?)
+    }
+
+    pub(super) fn side_pair_key(&self, thread_id: ThreadId) -> Option<ThreadId> {
+        if self.side_threads.contains_key(&thread_id) {
+            Some(thread_id)
+        } else {
+            self.side_thread_for_parent(thread_id)
+        }
+    }
+
+    pub(super) fn side_thread_for_parent(&self, parent_thread_id: ThreadId) -> Option<ThreadId> {
+        self.side_threads.iter().find_map(|(thread_id, state)| {
+            (state.parent_thread_id == parent_thread_id).then_some(*thread_id)
+        })
     }
 
     pub(super) fn set_side_parent_status(
@@ -386,13 +440,8 @@ impl App {
         target_thread_id: ThreadId,
     ) -> Option<ThreadId> {
         let active_thread_id = self.current_displayed_thread_id()?;
-        let (&side_thread_id, state) = self.side_threads.iter().next()?;
-        if target_thread_id == side_thread_id || target_thread_id == active_thread_id {
-            return None;
-        }
-
-        (active_thread_id == side_thread_id || active_thread_id == state.parent_thread_id)
-            .then_some(side_thread_id)
+        let state = self.side_threads.get(&active_thread_id)?;
+        (target_thread_id == state.parent_thread_id).then_some(active_thread_id)
     }
 
     pub(super) async fn toggle_side_conversation(
@@ -403,12 +452,9 @@ impl App {
         let Some(active_thread_id) = self.current_displayed_thread_id() else {
             return Ok(());
         };
-        let Some((&side_thread_id, state)) = self.side_threads.iter().next() else {
-            return Ok(());
-        };
-        let target_thread_id = if active_thread_id == side_thread_id {
+        let target_thread_id = if let Some(state) = self.side_threads.get(&active_thread_id) {
             state.parent_thread_id
-        } else if active_thread_id == state.parent_thread_id {
+        } else if let Some(side_thread_id) = self.side_thread_for_parent(active_thread_id) {
             side_thread_id
         } else {
             return Ok(());
@@ -421,6 +467,29 @@ impl App {
         {
             self.surface_pending_inactive_thread_interactive_requests()
                 .await?;
+        }
+        Ok(())
+    }
+
+    pub(super) async fn hide_focused_side_pane(
+        &mut self,
+        tui: &mut tui::Tui,
+        app_server: &mut AppServerSession,
+    ) -> Result<()> {
+        let Some(child) = self.current_displayed_thread_id() else {
+            return Ok(());
+        };
+        let Some(side) = self.side_threads.get(&child) else {
+            return Ok(());
+        };
+        let parent = side.parent_thread_id;
+        self.select_agent_thread(tui, app_server, parent).await?;
+        if self.current_displayed_thread_id() == Some(parent)
+            && let Some(side) = self.side_threads.get_mut(&child)
+        {
+            side.pane_open = false;
+            tui.frame_requester().schedule_frame();
+            self.focus_returned_parent_composer(parent).await?;
         }
         Ok(())
     }
@@ -536,6 +605,7 @@ impl App {
         self.pending_server_profiles.remove(&thread_id);
         self.agents_overview.activity.remove(&thread_id);
         self.side_threads.remove(&thread_id);
+        self.side_companions.remove(&thread_id);
         self.agent_navigation.remove(thread_id);
         if self.active_thread_id == Some(thread_id) {
             self.clear_active_thread().await;
@@ -616,6 +686,8 @@ impl App {
 
     pub(super) fn side_boundary_prompt_item() -> ResponseItem {
         ResponseItem::Message {
+            status: None,
+            encrypted_content: None,
             id: None,
             role: "user".to_string(),
             content: vec![ContentItem::InputText {
@@ -725,12 +797,18 @@ impl App {
             return Ok(AppRunControl::Continue);
         }
 
-        if let Some((&side_thread_id, state)) = self.side_threads.iter().next()
-            && (parent_thread_id != state.parent_thread_id
-                || !self.discard_side_thread(app_server, side_thread_id).await)
-        {
-            self.restore_side_user_message(user_message.take());
-            self.sync_side_thread_ui();
+        if let Some(side_thread_id) = self.side_thread_for_parent(parent_thread_id) {
+            self.select_agent_thread(tui, app_server, side_thread_id)
+                .await?;
+            if self.active_thread_id == Some(side_thread_id) {
+                if let Some(user_message) = user_message.take() {
+                    let _ = self
+                        .chat_widget
+                        .submit_user_message_as_plain_user_turn(user_message);
+                }
+            } else {
+                self.restore_side_user_message(user_message.take());
+            }
             return Ok(AppRunControl::Continue);
         }
 
@@ -770,6 +848,7 @@ impl App {
                     /*agent_role*/ None,
                     /*is_closed*/ false,
                 );
+                self.sync_agent_picker_thread(child_thread_id);
                 if let Err(err) = app_server
                     .thread_inject_items(child_thread_id, vec![Self::side_boundary_prompt_item()])
                     .await
@@ -783,7 +862,7 @@ impl App {
                     return Ok(AppRunControl::Continue);
                 }
                 if let Err(err) = self
-                    .select_agent_thread_and_discard_side(tui, app_server, child_thread_id)
+                    .select_agent_thread(tui, app_server, child_thread_id)
                     .await
                 {
                     let discarded = self
