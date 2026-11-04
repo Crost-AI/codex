@@ -76,6 +76,7 @@ async fn dropping_tool_call_cancels_remote_request() -> anyhow::Result<()> {
             ClientConfig::default().with_protocol_version(ProtocolVersion::V_2025_06_18),
             Some(Duration::from_secs(5)),
             Box::new(|_, _| Box::pin(async { anyhow::bail!("unexpected elicitation") })),
+            /*custom_notification_handler*/ None,
         ));
         let request = tokio::select! {
             result = &mut initialize => panic!("client initialized before handshake: {result:?}"),
@@ -168,6 +169,7 @@ async fn dropping_shared_resource_and_custom_requests_cancels_the_pending_reques
             ClientConfig::default(),
             Some(Duration::from_secs(5)),
             Box::new(|_, _| panic!("unexpected startup elicitation")),
+            /*custom_notification_handler*/ None,
         ),
         async {
             let Some(ClientJsonRpcMessage::Request(request)) = server.receive().await else {
@@ -450,6 +452,7 @@ async fn transport_eof_releases_pending_elicitations_without_dropping_client() -
                 Box::pin(async move { Ok(response_rx.await?) })
             }),
             pause_state,
+            /*custom_notification_handler*/ None,
         );
         let (client_transport, server_transport) = tokio::io::duplex(/*max_buf_size*/ 4096);
         let client = serve_directly(service, client_transport, /*peer_info*/ None);

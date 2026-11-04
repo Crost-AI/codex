@@ -37,6 +37,13 @@ pub(crate) struct ManagedClient {
     pub(crate) server_instructions: Option<String>,
     pub(crate) server_supports_sandbox_state_meta_capability: bool,
     pub(crate) client_supports_network_policy_meta_capability: bool,
+    /// Whether the server declared the experimental `codex/channel`
+    /// capability in its initialize result.
+    pub(crate) declares_channel_capability: bool,
+    /// The `commands` reply-routing descriptor from the `codex/channel`
+    /// capability value, when the server opted into host-executed slash
+    /// commands.
+    pub(crate) channel_commands_descriptor: Option<codex_channels::ChannelCommandsDescriptor>,
     pub(crate) codex_apps_tools_cache_context: Option<ConnectorRuntimeContext<ToolInfo>>,
 }
 

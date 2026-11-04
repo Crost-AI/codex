@@ -19,6 +19,7 @@ fn status(
         http_origin: None,
         server_info: None,
         server_capabilities: None,
+        tool_list_meta: None,
         tools: Default::default(),
         tools_error: None,
         resources: Vec::new(),

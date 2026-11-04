@@ -884,7 +884,9 @@ impl McpRuntime {
 
     /// Per-server `codex/channel` capability declaration for the live
     /// connection set (used by the `/channels` status view).
-    pub async fn latest_list_channel_capabilities(&self) -> std::collections::HashMap<String, bool> {
+    pub async fn latest_list_channel_capabilities(
+        &self,
+    ) -> std::collections::HashMap<String, bool> {
         self.latest_connections().list_channel_capabilities().await
     }
 

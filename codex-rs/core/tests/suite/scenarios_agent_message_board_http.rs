@@ -464,6 +464,7 @@ async fn http_board_is_shared_with_children(mode: BoardMode) -> anyhow::Result<(
                     .with_protocol_version(rmcp::model::ProtocolVersion::V_2025_11_25),
                 /*timeout*/ None,
                 Box::new(|_, _| Box::pin(async { anyhow::bail!("unexpected elicitation") })),
+                /*custom_notification_handler*/ None,
             )
             .await;
         if token == "wrong-token" || host == "unlisted.example" {
@@ -588,6 +589,7 @@ async fn http_shutdown_releases_pending_binding() -> anyhow::Result<()> {
                 .with_protocol_version(rmcp::model::ProtocolVersion::V_2025_11_25),
             /*timeout*/ None,
             Box::new(|_, _| Box::pin(async { anyhow::bail!("unexpected elicitation") })),
+            /*custom_notification_handler*/ None,
         )
         .await?;
     {

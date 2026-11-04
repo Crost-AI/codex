@@ -215,6 +215,7 @@ pub(crate) fn startup(
                             }))
                             .boxed()
                         }),
+                        /*custom_notification_handler*/ None,
                     )
                     .await?;
                 let (tools, meta) = list_tools_for_client_uncached(

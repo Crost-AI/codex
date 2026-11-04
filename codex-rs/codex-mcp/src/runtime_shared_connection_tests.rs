@@ -99,6 +99,7 @@ async fn forced_refresh_replaces_pending_connection_without_interrupting_other_c
         auth_manager: None,
         elicitation_reviewer: None,
         elicitation_lifecycle: None,
+        channel_wiring: None,
     };
     let binding = runtime.current_binding_for_call("test_server");
     tokio::pin!(binding);

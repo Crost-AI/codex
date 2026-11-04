@@ -570,11 +570,7 @@ pub fn mcp_server_sources(config: &McpConfig) -> HashMap<String, McpServerSource
                 .as_ref()
                 .map(mcp_server_source_label)
                 .unwrap_or_else(|| "config.toml".to_string());
-            let overridden_sources = sources
-                .iter()
-                .rev()
-                .map(mcp_server_source_label)
-                .collect();
+            let overridden_sources = sources.iter().rev().map(mcp_server_source_label).collect();
             (
                 name.clone(),
                 McpServerSourceInfo {
@@ -899,7 +895,11 @@ pub(crate) async fn collect_mcp_server_status_snapshot_from_manager(
 ) -> McpServerStatusSnapshot {
     let selected_servers: HashSet<&str> = server_names.iter().map(String::as_str).collect();
     let include_server = |name: &str| selected_servers.contains(name);
-    let ((server_infos, (tools, tools_errors, tool_list_meta), channel_capabilities), resources, resource_templates) = tokio::join!(
+    let (
+        (server_infos, (tools, tools_errors, tool_list_meta), channel_capabilities),
+        resources,
+        resource_templates,
+    ) = tokio::join!(
         async {
             let server_infos = mcp_connection_manager
                 .list_available_server_infos(include_server)

@@ -144,6 +144,7 @@ async fn tool_calls_deliver_only_negotiated_trusted_network_policy() -> anyhow::
                 ),
                 Some(Duration::from_secs(5)),
                 Box::new(|_, _| async { Err(anyhow!("unexpected elicitation")) }.boxed()),
+                /*custom_notification_handler*/ None,
             )
             .await?;
         let mut managed = create_test_managed_client(vec![create_test_tool("docs", "echo")]).await;

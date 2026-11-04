@@ -344,6 +344,7 @@ impl Session {
             client_id: None,
             metadata: UserInputMetadata {
                 acceptance_order: Some(self.reserve_user_input_order().await),
+                response_item_uuid: None,
                 origin: Default::default(),
             },
         }];
@@ -383,7 +384,7 @@ impl Session {
         }
         let text = self.services.channel_hub.render_batch(&events);
         self.input_queue
-            .extend_pending_input_and_accept_mailbox_delivery_for_turn_state(
+            .extend_pending_input_and_notify_for_turn_state(
                 active_turn.turn_state.as_ref(),
                 vec![TurnInput::UserInput {
                     content: vec![UserInput::Text {
@@ -393,6 +394,7 @@ impl Session {
                     client_id: None,
                     metadata: UserInputMetadata {
                         acceptance_order: Some(self.reserve_user_input_order().await),
+                        response_item_uuid: None,
                         origin: Default::default(),
                     },
                 }],
