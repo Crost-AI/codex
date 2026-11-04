@@ -504,6 +504,9 @@ impl AsyncManagedClient {
         publish_apps: Option<watch::Sender<Option<std::sync::Weak<RmcpClient>>>>,
         channel_notification_handler: Option<CustomNotificationHandler>,
     ) -> Self {
+        // Crost: a channel notification handler belongs to one session, so a
+        // channel-wired connection stays private instead of joining the pool.
+        let connection_pool = connection_pool.filter(|_| channel_notification_handler.is_none());
         let is_codex_apps_mcp_server = server_name == CODEX_APPS_MCP_SERVER_NAME;
         let reconnect_server_name = server_name.clone();
         let reconnect_tx_event = tx_event.clone();
