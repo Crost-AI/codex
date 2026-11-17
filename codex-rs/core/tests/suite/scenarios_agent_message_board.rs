@@ -42,16 +42,17 @@ enum BoardClock {
 }
 
 impl codex_core::TimeProvider for BoardClock {
-    fn current_time(&self, _thread_id: codex_protocol::ThreadId) -> codex_core::TimeFuture<'_> {
-        Box::pin(async move {
-            match self {
-                Self::Available => Ok(chrono::DateTime::parse_from_rfc3339(
-                    "2026-09-18T12:00:00Z",
-                )?
-                .with_timezone(&chrono::Utc)),
-                Self::Unavailable => Err(anyhow::anyhow!("board clock unavailable")),
-            }
-        })
+    fn current_time(
+        &self,
+        _thread_id: codex_protocol::ThreadId,
+    ) -> anyhow::Result<chrono::DateTime<chrono::Utc>> {
+        match self {
+            Self::Available => Ok(
+                chrono::DateTime::parse_from_rfc3339("2026-09-18T12:00:00Z")?
+                    .with_timezone(&chrono::Utc),
+            ),
+            Self::Unavailable => Err(anyhow::anyhow!("board clock unavailable")),
+        }
     }
 
     fn sleep(
@@ -1060,7 +1061,7 @@ async fn codex_instances_share_board_with_fixed_access() -> anyhow::Result<()> {
     let guardian_board =
         LocalBoard::new(SqliteConfig::new_for_testing(alias.try_into()?), board_id);
     let mut extensions = ExtensionRegistryBuilder::new();
-    codex_app_server::install_agent_message_board(
+    codex_agent_message_board_host::install_agent_message_board(
         &mut extensions,
         Arc::downgrade(&test.thread_manager),
     );

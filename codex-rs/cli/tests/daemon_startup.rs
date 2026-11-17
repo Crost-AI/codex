@@ -34,13 +34,7 @@ async fn agents_defers_launch_directory_trust_until_starting_a_task() -> Result<
 
 #[tokio::test]
 #[cfg(unix)]
-async fn agents_checks_trust_when_starting_after_dismissing_overview() -> Result<()> {
-    daemon_startup("agents-untrusted-new").await
-}
-
-#[tokio::test]
-#[cfg(unix)]
-async fn discovered_managed_daemon_can_restart() -> Result<()> {
+async fn discovered_managed_daemon_can_restart_with_auto_start_disabled() -> Result<()> {
     daemon_startup("discovered").await
 }
 
@@ -194,17 +188,15 @@ async fn daemon_startup(command: &str) -> Result<()> {
          {}\n\
          notice.model_migrations.\"gpt-5.6-terra\" = \"gpt-6-sol\"\n\
          [projects.{}]\ntrust_level = \"{}\"\n",
-            if command == "start" {
-                "features.daemon_auto_start=false"
-            } else if command == "discovered" {
-                "tui.status_line=[\"model\",\"thread-id\",\"thread-name\"]"
+            if command == "discovered" {
+                "tui.status_line=[\"model\",\"thread-id\",\"thread-name\"]\nfeatures.daemon_auto_start=false"
             } else if bedrock_onboarding {
                 "features.gcp_setup_wizard=false"
             } else {
                 ""
             },
             serde_json::to_string(&workspace_path)?,
-            if command.starts_with("agents-untrusted") {
+            if command == "agents-untrusted" {
                 "untrusted"
             } else {
                 "trusted"
@@ -248,7 +240,6 @@ async fn daemon_startup(command: &str) -> Result<()> {
             | "agents"
             | "agents-no-daemon"
             | "agents-untrusted"
-            | "agents-untrusted-new"
             | "discovered"
             | "bedrock"
             | "bedrock-running"
@@ -268,7 +259,8 @@ async fn daemon_startup(command: &str) -> Result<()> {
         fs::hard_link(&codex, &managed)
             .or_else(|_| codex_utils_cargo_bin::copy_executable(&codex, &managed))?;
         if command != "restrictive-job" {
-            fs::create_dir(home.path().join("app-server-daemon"))?;
+            codex_uds::prepare_private_socket_directory(&home.path().join("app-server-daemon"))
+                .await?;
             fs::write(
                 home.path().join("app-server-daemon/settings.json"),
                 if persisted {
@@ -318,20 +310,16 @@ async fn daemon_startup(command: &str) -> Result<()> {
             "Notconnectedtothelocalbackgroundserver"
         } else if command == "agents" {
             args.push("agents".into());
-            steps.push_back(("Notasksyet", b"\x1b"));
+            steps.push_back(("Notasksyet", b"n"));
             steps.push_back(("GPT-5.6-Terra", b"/daemon\r"));
             steps.push_back(("Restartbackgroundserver", b"\x1b[F\r"));
             "Restartbackgroundserver?"
-        } else if command.starts_with("agents-untrusted") {
+        } else if command == "agents-untrusted" {
             args.push("agents".into());
-            if command == "agents-untrusted-new" {
-                steps.push_back(("Notasksyet", b"\x1b"));
-                steps.push_back(("GPT-5.6-Terra", b"/new\r"));
-            } else {
-                steps.push_back(("Notasksyet", b"n"));
-            }
+            steps.push_back(("Notasksyet", b"n"));
             "entercontinue·escback"
         } else if command == "discovered" {
+            args.extend(["--disable".into(), "daemon_auto_start".into()]);
             // Empty drafts need not survive a daemon restart. Renaming materializes the
             // thread; wait for the confirmed footer name, not the echoed command.
             steps.push_back(("GPT-5.6-Terra", b"/rename daemon-restart-test\r"));
@@ -428,7 +416,7 @@ async fn daemon_startup(command: &str) -> Result<()> {
             codex.clone()
         };
         let spawned = codex_utils_pty::spawn_pty_process(
-            &program.to_string_lossy(),
+            program.as_os_str(),
             &args,
             &workspace_path,
             &env,

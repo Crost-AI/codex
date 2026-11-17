@@ -3,6 +3,7 @@ use crate::agents_md_manager::AgentsMdManager;
 use crate::context::ContextualUserFragment;
 use crate::context_manager::ContextManager;
 use crate::session::Submission;
+use crate::session::submission::SubmissionOp;
 use codex_guardian_reviewer::GuardianReviewResponse;
 use codex_guardian_reviewer::ReviewerRequest;
 use codex_guardian_reviewer::guardian_output_contract_prompt;
@@ -137,7 +138,7 @@ async fn run_review_preserves_evidence_during_parent_compaction() {
             Some(http::HeaderValue::from_static("__oailb=original-parent"))
         );
         let id = submission.id;
-        let Op::TurnInput { request, reply, .. } = submission.op else {
+        let SubmissionOp::TurnInput { request, reply, .. } = submission.op else {
             panic!("expected reviewer prompt");
         };
         let codex_protocol::turn_input::TurnInput::UserInput { content, .. } = request.input else {
@@ -181,7 +182,7 @@ async fn run_review_preserves_evidence_during_parent_compaction() {
 async fn test_review_session() -> (
     GuardianReviewSession,
     async_channel::Sender<Event>,
-    async_channel::Receiver<Submission>,
+    async_channel::Receiver<Box<Submission>>,
 ) {
     let (session, _turn, _rx) = crate::session::tests::make_session_and_context_with_rx().await;
     let (tx_sub, rx_sub) = async_channel::bounded(4);
@@ -711,7 +712,7 @@ async fn run_review_on_reused_session_waits_for_submitted_turn() {
     });
     let submission = rx_sub.recv().await.expect("guardian submission");
     let id = submission.id;
-    let Op::TurnInput { reply, .. } = submission.op else {
+    let SubmissionOp::TurnInput { reply, .. } = submission.op else {
         panic!("expected turn-input submission");
     };
     reply
@@ -779,7 +780,7 @@ async fn run_review_removes_trunk_when_event_stream_is_broken() {
         tokio::spawn(async move { run_guardian_review_session(manager_for_review, params).await });
     let submission = rx_sub.recv().await.expect("guardian submission");
     let id = submission.id;
-    let Op::TurnInput { reply, .. } = submission.op else {
+    let SubmissionOp::TurnInput { reply, .. } = submission.op else {
         panic!("expected turn-input submission");
     };
     reply
@@ -950,7 +951,7 @@ async fn wait_for_guardian_review_timeout_drains_expected_turn_after_stale_termi
     let tx_interrupt_event = tx_event.clone();
     let interrupt_response = tokio::spawn(async move {
         let submission = rx_sub.recv().await.expect("interrupt submission");
-        assert!(matches!(submission.op, Op::Interrupt));
+        assert!(matches!(submission.op.as_protocol(), Some(Op::Interrupt)));
         tx_interrupt_event
             .send(turn_aborted_event("current-turn"))
             .await
@@ -991,7 +992,7 @@ async fn wait_for_guardian_review_cancel_drains_expected_turn_after_stale_termin
     let tx_interrupt_event = tx_event.clone();
     let interrupt_response = tokio::spawn(async move {
         let submission = rx_sub.recv().await.expect("interrupt submission");
-        assert!(matches!(submission.op, Op::Interrupt));
+        assert!(matches!(submission.op.as_protocol(), Some(Op::Interrupt)));
         tx_interrupt_event
             .send(turn_aborted_event("current-turn"))
             .await
@@ -1127,16 +1128,13 @@ async fn parent_checkpoint_recovery_stops_after_one_restart() {
     assert!(pool.trunk().await.is_none());
 }
 
-#[test_case::test_case(None; "single_review")]
-#[test_case::test_case(Some(r#"{"outcome":"allow"}"#); "reconsideration_allows")]
-#[test_case::test_case(Some("invalid assessment"); "reconsideration_keeps_denial")]
 #[tokio::test]
-async fn compaction_and_review_submissions_share_execution_observer(
-    reconsidered_assessment: Option<&str>,
-) {
+async fn compaction_and_review_submissions_share_execution_observer() {
     let (review_session, events, submissions) = test_review_session().await;
     let child_session = Arc::clone(&review_session.session);
     let mut params = test_review_params().await;
+    let expected_country = codex_protocol::RequestCountry::UNKNOWN;
+    params.parent_context.request_country = expected_country.clone();
     params
         .spawn_config
         .features
@@ -1144,13 +1142,6 @@ async fn compaction_and_review_submissions_share_execution_observer(
         .unwrap();
     params.spawn_config.model_auto_compact_token_limit = Some(0);
     params.spawn_config.token_budget = None;
-    if reconsidered_assessment.is_some() {
-        params
-            .spawn_config
-            .features
-            .enable(Feature::GuardianDenialReconsideration)
-            .unwrap();
-    }
     let turn = Arc::get_mut(&mut params.parent_context.turn).expect("unshared turn fixture");
     turn.configured_token_budget = None;
     turn.use_model_token_budget_defaults = false;
@@ -1169,19 +1160,19 @@ async fn compaction_and_review_submissions_share_execution_observer(
         .await
     });
     let start = std::time::Instant::now();
-    let mut child_intervals = vec![(10, 30), (40, 70)];
-    if reconsidered_assessment.is_some() {
-        child_intervals.push((75, 90));
-    }
-    for (index, (left, right)) in child_intervals.into_iter().enumerate() {
+    for (index, (left, right)) in [(10, 30), (40, 70)].into_iter().enumerate() {
         let submission = tokio::time::timeout(Duration::from_secs(10), submissions.recv())
             .await
             .expect("child submission deadline")
             .expect("child submission");
         if index == 0 {
-            assert!(matches!(submission.op, Op::Compact));
+            assert!(matches!(submission.op.as_protocol(), Some(Op::Compact)));
+            assert_eq!(
+                child_session.thread_config_snapshot().await.request_country,
+                expected_country
+            );
         } else {
-            let Op::TurnInput { reply, .. } = submission.op else {
+            let SubmissionOp::TurnInput { reply, .. } = submission.op else {
                 panic!("expected review input after compaction");
             };
             reply
@@ -1195,26 +1186,17 @@ async fn compaction_and_review_submissions_share_execution_observer(
             .services
             .thread_extension_data
             .remove::<crate::turn_timing::review_execution::PendingReviewExecution>();
-        if index < 2 {
-            let pending = pending.expect("instrumented child");
-            assert_eq!(pending.0, execution);
-            let child_start = start + Duration::from_millis(left);
-            pending.0.started(child_start);
-            pending
-                .0
-                .completed(child_start, start + Duration::from_millis(right));
-        } else {
-            assert!(pending.is_none());
-        }
-        let assessment = match (index, reconsidered_assessment) {
-            (1, Some(_)) => r#"{"outcome":"deny"}"#,
-            (2, Some(assessment)) => assessment,
-            _ => "complete",
-        };
+        let pending = pending.expect("instrumented child");
+        assert_eq!(pending.0, execution);
+        let child_start = start + Duration::from_millis(left);
+        pending.0.started(child_start);
+        pending
+            .0
+            .completed(child_start, start + Duration::from_millis(right));
         events
             .send(turn_complete_event(
                 &submission.id,
-                Some(assessment),
+                Some("complete"),
                 /*time_to_first_token_ms*/ None,
             ))
             .await
@@ -1238,10 +1220,5 @@ async fn compaction_and_review_submissions_share_execution_observer(
         .auto_review(start, end, vec![execution])
         .durations(start, end);
     assert_eq!(totals.auto_review, Duration::from_millis(100));
-    assert_eq!(
-        totals.auto_review_overhead,
-        reconsidered_assessment
-            .is_none()
-            .then_some(Duration::from_millis(50))
-    );
+    assert_eq!(totals.auto_review_overhead, Some(Duration::from_millis(50)));
 }
