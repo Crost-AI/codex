@@ -12046,6 +12046,13 @@
         "authStatus": {
           "$ref": "#/definitions/McpAuthStatus"
         },
+        "declaresChannelCapability": {
+          "description": "Whether the connected server declared the experimental `codex/channel` capability. Null while the server has not (yet) initialized.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
         "environmentId": {
           "description": "Environment that contributed this registration; null for a thread-wide server. Older servers omit this field.",
           "type": [
@@ -12062,6 +12069,14 @@
         },
         "name": {
           "type": "string"
+        },
+        "overriddenSources": {
+          "default": [],
+          "description": "Sources of same-name definitions that lost to the winning one.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
         },
         "pluginId": {
           "type": [
@@ -12103,6 +12118,13 @@
             {
               "type": "null"
             }
+          ]
+        },
+        "source": {
+          "description": "Human-readable source of the winning server definition (e.g. \"config.toml (user)\" or \"plugin `acme`\"). Null when unknown.",
+          "type": [
+            "string",
+            "null"
           ]
         },
         "toolListMeta": {
