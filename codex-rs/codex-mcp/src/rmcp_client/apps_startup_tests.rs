@@ -60,6 +60,7 @@ async fn start_overlapping_apps_clients(
             client_mcp_extensions: ClientMcpExtensions::default(),
             auth_changes: None,
             catalog_item_limit: crate::pagination::MAX_CODEX_APPS_TOOL_CATALOG_ITEMS,
+            channel_notification_handler: None,
         };
         let tool = create_test_tool(CODEX_APPS_MCP_SERVER_NAME, tool_name).tool;
         async move {

@@ -14,6 +14,7 @@ fn status(
 ) -> McpServerStatus {
     McpServerStatus {
         name: name.to_string(),
+        environment_id: None,
         runtime_status: None,
         plugin_id: None,
         http_origin: None,

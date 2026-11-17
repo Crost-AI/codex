@@ -560,6 +560,7 @@ async fn automatic_event_stream_reconnect_refreshes_request_auth() -> anyhow::Re
             ),
             Some(Duration::from_secs(5)),
             Box::new(|_, _| Box::pin(async { anyhow::bail!("unexpected elicitation") })),
+            /*custom_notification_handler*/ None,
         )
         .await?;
 

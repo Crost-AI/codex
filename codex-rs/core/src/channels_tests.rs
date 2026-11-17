@@ -6,6 +6,7 @@ use codex_channels::ChannelSetup;
 use codex_config::McpServerConfig;
 use codex_config::McpServerTransportConfig;
 use codex_mcp::EffectiveMcpServer;
+use codex_mcp::McpServerKey;
 use pretty_assertions::assert_eq;
 
 use super::ChannelHub;
@@ -82,8 +83,8 @@ fn env_overlay_applies_only_to_active_stdio_servers() {
     .expect("write .env");
 
     let mut servers = HashMap::from([
-        ("discord".to_string(), stdio_server(None)),
-        ("github".to_string(), stdio_server(None)),
+        (McpServerKey::unscoped("discord"), stdio_server(None)),
+        (McpServerKey::unscoped("github"), stdio_server(None)),
     ]);
     apply_channel_env_overlay(
         &mut servers,
@@ -92,7 +93,7 @@ fn env_overlay_applies_only_to_active_stdio_servers() {
     );
 
     assert_eq!(
-        server_env(&servers["discord"]),
+        server_env(&servers[&McpServerKey::unscoped("discord")]),
         Some(HashMap::from([
             ("DISCORD_BOT_TOKEN".to_string(), "from-dotenv".to_string()),
             ("EXTRA".to_string(), "1".to_string()),
@@ -104,7 +105,7 @@ fn env_overlay_applies_only_to_active_stdio_servers() {
         ]))
     );
     // Non-active servers never receive channel credentials.
-    assert_eq!(server_env(&servers["github"]), None);
+    assert_eq!(server_env(&servers[&McpServerKey::unscoped("github")]), None);
 }
 
 #[test]
@@ -118,8 +119,7 @@ fn env_overlay_lets_explicit_config_env_win() {
     )
     .expect("write .env");
 
-    let mut servers = HashMap::from([(
-        "discord".to_string(),
+    let mut servers = HashMap::from([(McpServerKey::unscoped("discord"),
         stdio_server(Some(HashMap::from([(
             "DISCORD_BOT_TOKEN".to_string(),
             "from-config".to_string(),
@@ -132,7 +132,7 @@ fn env_overlay_lets_explicit_config_env_win() {
     );
 
     assert_eq!(
-        server_env(&servers["discord"]),
+        server_env(&servers[&McpServerKey::unscoped("discord")]),
         Some(HashMap::from([
             ("DISCORD_BOT_TOKEN".to_string(), "from-config".to_string()),
             ("ONLY_IN_DOTENV".to_string(), "yes".to_string()),
@@ -148,14 +148,14 @@ fn env_overlay_lets_explicit_config_env_win() {
 #[test]
 fn env_overlay_missing_dotenv_still_injects_host_defaults() {
     let codex_home = tempfile::tempdir().expect("tempdir");
-    let mut servers = HashMap::from([("discord".to_string(), stdio_server(None))]);
+    let mut servers = HashMap::from([(McpServerKey::unscoped("discord"), stdio_server(None))]);
     apply_channel_env_overlay(
         &mut servers,
         &BTreeSet::from(["discord".to_string()]),
         codex_home.path(),
     );
     assert_eq!(
-        server_env(&servers["discord"]),
+        server_env(&servers[&McpServerKey::unscoped("discord")]),
         Some(HashMap::from([
             ("CHANNEL_NAMESPACES".to_string(), "codex".to_string()),
             (
