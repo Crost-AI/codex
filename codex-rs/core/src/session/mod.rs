@@ -5090,7 +5090,13 @@ impl Session {
                     .approval_policy
                     .value()
                     .to_string(),
-                format!("{:?}", session_configuration.sandbox_policy(&[])),
+                format!(
+                    "{:?}",
+                    codex_protocol::permissions::compatibility_sandbox_policy_for_permission_profile(
+                        &session_configuration.permission_profile(),
+                        session_configuration.cwd(),
+                    )
+                ),
             )
         };
         format!(

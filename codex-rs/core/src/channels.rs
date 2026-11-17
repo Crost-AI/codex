@@ -29,9 +29,10 @@ use codex_channels::resolve_channels;
 use codex_config::McpServerTransportConfig;
 use codex_mcp::ChannelWiring;
 use codex_mcp::EffectiveMcpServer;
+use codex_mcp::McpServerKey;
 use codex_mcp::ToolPluginContext;
 use codex_protocol::config_types::ModeKind;
-use codex_protocol::user_input::UserInput;
+use codex_user_input::ResolvedUserInput;
 use futures::FutureExt;
 use tracing::debug;
 use tracing::warn;
@@ -88,7 +89,7 @@ impl ChannelHub {
     pub(crate) fn refresh_setup(
         &self,
         tool_plugin_context: &ToolPluginContext,
-        mcp_servers: &HashMap<String, EffectiveMcpServer>,
+        mcp_servers: &HashMap<McpServerKey, EffectiveMcpServer>,
     ) -> ChannelSetup {
         let entries = self
             .entries
@@ -227,7 +228,7 @@ impl ChannelHub {
                 Some(serde_json::Value::Object(arguments)),
                 /*meta*/ None,
                 /*requested_timeout*/ None,
-                /*wait_for_server*/ false,
+                codex_mcp::McpToolStartup::Wait,
             )
             .await
         {
@@ -337,15 +338,11 @@ impl Session {
         }
         let text = hub.render_batch(&events);
         let input = vec![TurnInput::UserInput {
-            content: vec![UserInput::Text {
-                text,
-                text_elements: Vec::new(),
-            }],
+            content: vec![ResolvedUserInput::text(text)],
             client_id: None,
             metadata: UserInputMetadata {
                 acceptance_order: Some(self.reserve_user_input_order().await),
-                response_item_uuid: None,
-                origin: Default::default(),
+                ..Default::default()
             },
         }];
         self.maybe_emit_model_warnings_for_turn(turn_context.as_ref())
@@ -387,15 +384,11 @@ impl Session {
             .extend_pending_input_and_notify_for_turn_state(
                 active_turn.turn_state.as_ref(),
                 vec![TurnInput::UserInput {
-                    content: vec![UserInput::Text {
-                        text,
-                        text_elements: Vec::new(),
-                    }],
+                    content: vec![ResolvedUserInput::text(text)],
                     client_id: None,
                     metadata: UserInputMetadata {
                         acceptance_order: Some(self.reserve_user_input_order().await),
-                        response_item_uuid: None,
-                        origin: Default::default(),
+                        ..Default::default()
                     },
                 }],
             )
@@ -418,19 +411,22 @@ fn resolve_session_channels(
     entries: &[String],
     policy: &codex_channels::ChannelsPolicy,
     tool_plugin_context: &ToolPluginContext,
-    mcp_servers: &HashMap<String, EffectiveMcpServer>,
+    mcp_servers: &HashMap<McpServerKey, EffectiveMcpServer>,
 ) -> ChannelSetup {
+    // Channel opt-ins name servers, so a channel entry covers every
+    // registration of that name (thread-wide or environment-scoped).
     let configured_servers: BTreeSet<String> = mcp_servers
         .iter()
         .filter(|(_, server)| server.enabled())
-        .map(|(name, _)| name.clone())
+        .map(|(key, _)| key.name().to_string())
         .collect();
-    let plugin_ids_by_server: BTreeMap<String, String> = configured_servers
+    let plugin_ids_by_server: BTreeMap<String, String> = mcp_servers
         .iter()
-        .filter_map(|name| {
+        .filter(|(_, server)| server.enabled())
+        .filter_map(|(key, _)| {
             tool_plugin_context
-                .plugin_id_for_mcp_server_name(name)
-                .map(|plugin_id| (name.clone(), plugin_id.to_string()))
+                .plugin_id_for_server(key)
+                .map(|plugin_id| (key.name().to_string(), plugin_id.to_string()))
         })
         .collect();
     resolve_channels(entries, policy, &configured_servers, &plugin_ids_by_server)
@@ -463,14 +459,15 @@ pub(crate) fn channel_wiring_for_hub(
 /// environment of servers opted in as channels this session. Explicit `env`
 /// entries from the MCP server config win over `.env` values.
 pub(crate) fn apply_channel_env_overlay(
-    mcp_servers: &mut HashMap<String, EffectiveMcpServer>,
+    mcp_servers: &mut HashMap<McpServerKey, EffectiveMcpServer>,
     active_servers: &BTreeSet<String>,
     codex_home: &Path,
 ) {
-    for server_name in active_servers {
-        let Some(server) = mcp_servers.get(server_name) else {
+    for (server_key, server) in mcp_servers.iter_mut() {
+        let server_name = server_key.name();
+        if !active_servers.contains(server_name) {
             continue;
-        };
+        }
         let config = server.config();
         let McpServerTransportConfig::Stdio {
             command,
@@ -515,8 +512,7 @@ pub(crate) fn apply_channel_env_overlay(
             env_vars: env_vars.clone(),
             cwd: cwd.clone(),
         };
-        let updated = server.clone().with_config(overlaid);
-        mcp_servers.insert(server_name.clone(), updated);
+        *server = server.clone().with_config(overlaid);
     }
 }
 

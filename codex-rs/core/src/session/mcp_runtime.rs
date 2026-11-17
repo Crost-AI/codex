@@ -358,7 +358,7 @@ impl Session {
             selected_plugins: _,
         } = mcp_projection;
         config.host_cwd = desired.config.cwd.clone();
-        let mcp_servers = Self::bind_mcp_server_environments(
+        let mut mcp_servers = Self::bind_mcp_server_environments(
             &mut config,
             &desired.config,
             &desired.environments,

@@ -939,7 +939,7 @@ pub(crate) async fn collect_mcp_server_status_snapshot_from_manager(
                 .list_catalogs_with_errors(include_server)
                 .await;
             let mut channel_capabilities = mcp_connection_manager.list_channel_capabilities().await;
-            channel_capabilities.retain(|name, _| include_server(name));
+            channel_capabilities.retain(|key, _| include_server(key));
             (server_infos, tools, channel_capabilities)
         },
         async {

@@ -1618,7 +1618,7 @@ impl McpConnectionSet {
         server: &str,
     ) -> Option<codex_channels::ChannelCommandsDescriptor> {
         self.servers
-            .get(server)?
+            .get(self.resolve_server_name(server)?)?
             .connection
             .client()
             .await
@@ -1630,7 +1630,7 @@ impl McpConnectionSet {
     /// experimental `codex/channel` capability during initialization.
     /// Servers whose startup failed (or is still pending after failure) are
     /// omitted.
-    pub async fn list_channel_capabilities(&self) -> HashMap<String, bool> {
+    pub async fn list_channel_capabilities(&self) -> HashMap<McpServerKey, bool> {
         let mut capabilities = HashMap::new();
         for (server_name, view) in &self.servers {
             if let Ok(managed_client) = view.connection.client().await {
