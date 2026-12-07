@@ -145,7 +145,6 @@ impl McpRequestProcessor {
             scopes,
             timeout_secs,
         } = params;
-        let auth = self.auth_manager.auth().await;
         let (mcp_config, runtime_context) = match thread_id.as_deref() {
             Some(thread_id) => {
                 let (_, thread) = self.load_thread(thread_id).await?;
@@ -167,6 +166,11 @@ impl McpRequestProcessor {
                 (mcp_config, runtime_context)
             }
         };
+        codex_rmcp_client::ensure_oauth_storage_enabled(
+            mcp_config.mcp_oauth_credentials_store_mode,
+        )
+        .map_err(|error| invalid_request(error.to_string()))?;
+        let auth = self.auth_manager.auth().await;
         let effective_servers = codex_mcp::effective_mcp_servers(&mcp_config, auth.as_ref());
         let key = mcp_config
             .mcp_server_catalog
@@ -240,6 +244,7 @@ impl McpRequestProcessor {
                         client_id: &idp.client_id,
                         client_secret: idp.client_secret.as_ref().map(|secret| secret.as_str()),
                         token_endpoint_auth_method: idp.token_endpoint_auth_method,
+                        store_mode: mcp_config.mcp_oauth_credentials_store_mode,
                         keyring_backend_kind: mcp_config.auth_keyring_backend_kind,
                         callback_port: mcp_config.mcp_oauth_callback_port,
                         callback_url: mcp_config.mcp_oauth_callback_url.as_deref(),
@@ -575,14 +580,19 @@ impl McpRequestProcessor {
         let mut server_sources = codex_mcp::mcp_server_sources(&mcp_config);
         refine_config_layer_sources(&mut server_sources, &config_layer_stack);
 
-        let data: Vec<McpServerStatus> = keys
+        let mut data: Vec<McpServerStatus> = keys
             .iter()
-            .map(|key| McpServerStatus {
-                name: key.name().to_owned(),
-                environment_id: key.scoped_environment_id().map(str::to_owned),
-                runtime_status: runtime_statuses.get(key).copied().map(Into::into),
-                plugin_id: mcp_config.mcp_server_catalog.server(key).and_then(
-                    |server| match server.source() {
+            .map(|key| {
+                let server = mcp_config.mcp_server_catalog.server(key);
+                let http_url = server.and_then(|server| match &server.config().transport {
+                    McpServerTransportConfig::StreamableHttp { url, .. } => Some(url.as_str()),
+                    McpServerTransportConfig::Stdio { .. } => None,
+                });
+                McpServerStatus {
+                    name: key.name().to_owned(),
+                    environment_id: key.scoped_environment_id().map(str::to_owned),
+                    runtime_status: runtime_statuses.get(key).copied().map(Into::into),
+                    plugin_id: server.and_then(|server| match server.source() {
                         McpServerSource::Plugin(plugin)
                         | McpServerSource::SelectedPlugin(plugin) => {
                             Some(plugin.plugin_id().to_owned())
@@ -590,46 +600,49 @@ impl McpRequestProcessor {
                         McpServerSource::Config
                         | McpServerSource::Compatibility { .. }
                         | McpServerSource::Extension { .. } => None,
-                    },
-                ),
-                http_origin: mcp_config
-                    .mcp_server_catalog
-                    .server(key)
-                    .and_then(|server| match &server.config().transport {
-                        McpServerTransportConfig::StreamableHttp { url, .. } => {
-                            url::Url::parse(url).ok().and_then(|url| {
-                                matches!(url.scheme(), "http" | "https")
-                                    .then(|| url.origin().ascii_serialization())
-                            })
-                        }
-                        McpServerTransportConfig::Stdio { .. } => None,
                     }),
-                server_info: snapshot.server_infos.remove(key),
-                server_capabilities: snapshot.server_capabilities.remove(key),
-                tool_list_meta: snapshot
-                    .tool_list_meta
-                    .remove(key)
-                    .map(Arc::unwrap_or_clone),
-                tools: snapshot.tools_by_server.remove(key).unwrap_or_default(),
-                tools_error: snapshot.tools_errors.remove(key),
-                resources: snapshot.resources.remove(key).unwrap_or_default(),
-                resource_templates: snapshot.resource_templates.remove(key).unwrap_or_default(),
-                auth_status: snapshot
-                    .auth_statuses
-                    .remove(key)
-                    .unwrap_or(CoreMcpAuthStatus::Unsupported)
-                    .into(),
-                source: server_sources
-                    .get(key.name())
-                    .map(|info| info.source.clone()),
-                overridden_sources: server_sources
-                    .get(key.name())
-                    .map(|info| info.overridden_sources.clone())
-                    .unwrap_or_default(),
-                declares_channel_capability: snapshot.channel_capabilities.remove(key),
+                    http_origin: http_url
+                        .and_then(|url| url::Url::parse(url).ok())
+                        .filter(|url| matches!(url.scheme(), "http" | "https"))
+                        .map(|url| url.origin().ascii_serialization()),
+                    http_url: http_url.map(Into::into),
+                    server_info: snapshot.server_infos.remove(key),
+                    server_capabilities: snapshot.server_capabilities.remove(key),
+                    tool_list_meta: snapshot
+                        .tool_list_meta
+                        .remove(key)
+                        .map(Arc::unwrap_or_clone),
+                    tools: snapshot.tools_by_server.remove(key).unwrap_or_default(),
+                    tools_error: snapshot.tools_errors.remove(key),
+                    resources: snapshot.resources.remove(key).unwrap_or_default(),
+                    resource_templates: snapshot.resource_templates.remove(key).unwrap_or_default(),
+                    auth_status: snapshot
+                        .auth_statuses
+                        .remove(key)
+                        .unwrap_or(CoreMcpAuthStatus::Unsupported)
+                        .into(),
+                    source: server_sources
+                        .get(key.name())
+                        .map(|info| info.source.clone()),
+                    overridden_sources: server_sources
+                        .get(key.name())
+                        .map(|info| info.overridden_sources.clone())
+                        .unwrap_or_default(),
+                    declares_channel_capability: snapshot.channel_capabilities.remove(key),
+                }
             })
             .collect();
 
+        if let Some(connector_id) = params.connector_id.as_deref() {
+            for status in &mut data {
+                status.tools.retain(|_, tool| {
+                    tool.meta.as_ref().is_some_and(|meta| {
+                        meta["connector_id"].as_str() == Some(connector_id)
+                            || meta["connectorId"].as_str() == Some(connector_id)
+                    })
+                });
+            }
+        }
         Ok(ListMcpServerStatusResponse { data, next_cursor })
     }
 

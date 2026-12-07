@@ -35,6 +35,7 @@ enum Rejection {
     GoingAway,
 }
 
+/// Transient closes can retry. A classifier rejection ends the turn and the next turn uses WebSocket.
 #[test_case::test_case(Rejection::AdvertisedLimit, 0, 1; "advertised_limit_skips_websocket_upload")]
 #[test_case::test_case(Rejection::Oversized, 1, 1; "size_rejection_before_any_text")]
 #[test_case::test_case(Rejection::OversizedWarmup, 0, 1; "size_rejection_during_prewarm")]
@@ -73,15 +74,20 @@ async fn retry_transport(
         }
     });
 
-    let mut builder = test_codex().with_config(move |config| {
-        config.model_provider.base_url = Some(base_url);
-        config.model_provider.supports_websockets = true;
-        config.model_provider.stream_max_retries = Some(1);
-        config.model_provider.request_max_retries = Some(0);
-    });
+    let mut builder = test_codex()
+        .with_thread_extension(super::fallback_metrics())
+        .with_config(move |config| {
+            config.model_provider.base_url = Some(base_url);
+            config.model_provider.supports_websockets = true;
+            config.model_provider.stream_max_retries = Some(1);
+            config.model_provider.request_max_retries = Some(0);
+        });
     let test = builder.build_with_auto_env(&http).await?;
     test.submit_turn("first").await?;
     assert_eq!(generations.load(Ordering::Relaxed), expected_ws_generations);
+    if expected_posts == 1 {
+        super::assert_fallback_metric(&test, "websocket_message_too_large", "none");
+    }
     assert_eq!(
         responses::received_responses_requests(&http).await.len(),
         expected_posts

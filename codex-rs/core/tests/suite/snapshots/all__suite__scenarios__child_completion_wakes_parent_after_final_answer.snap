@@ -16,15 +16,14 @@ Settings:
   text: {"verbosity":"low"}
   tool_choice: "auto"
 -- request 1 (turn) --
-00:additional_tools/developer (3; hash=e65af59b227d000c):
-        - namespace/functions; hash=1377b145cdccf5b4
+00:additional_tools/developer (3; hash=d703c45e229f9f61):
+        - namespace/functions; hash=30b7e828e6907743
           - custom/exec
           - function/wait
-          - function/request_user_input
           - function/request_user_input_async
         - namespace/clock: Tools for reading and waiting on time.; hash=f402e8c5e9b5e317
           - function/sleep
-        - namespace/collaboration: Tools for spawning and managing sub-agents.; hash=0271b89d55152d99
+        - namespace/collaboration: Tools for spawning and managing sub-agents.; hash=a097b9364047b8bb
           - function/followup_task
           - function/interrupt_agent
           - function/list_agents
@@ -35,7 +34,10 @@ Settings:
     <MODEL_INSTRUCTIONS>
 02:message/developer[2]:
     [01] <PERMISSIONS_INSTRUCTIONS>
-    [02] <COLLABORATION_MODE>
+    [02] <tools>
+        Deferred tool namespaces:
+        - message_user: Ask the user questions.
+        </tools>
 03:message/developer:
     <MULTI_AGENT_ROLE>
 04:message/developer:
@@ -54,14 +56,13 @@ Settings:
 ## Window 2 (after request 3: input diverged at item 00)
 Settings: same as window 1
 -- request 4 (turn) --
-00:additional_tools/developer (3; hash=4c3fa46ab2c6ed7d):
-        - namespace/functions; hash=d0883eefc88509b7
+00:additional_tools/developer (3; hash=6fa60e5cc3be1d22):
+        - namespace/functions; hash=9f0e76d8f394c0bc
           - custom/exec
           - function/wait
-          - function/request_user_input
         - namespace/clock: Tools for reading and waiting on time.; hash=f402e8c5e9b5e317
           - function/sleep
-        - namespace/collaboration: Tools for spawning and managing sub-agents.; hash=0271b89d55152d99
+        - namespace/collaboration: Tools for spawning and managing sub-agents.; hash=a097b9364047b8bb
           - function/followup_task
           - function/interrupt_agent
           - function/list_agents
@@ -72,7 +73,10 @@ Settings: same as window 1
     <MODEL_INSTRUCTIONS>
 02:message/developer[2]:
     [01] <PERMISSIONS_INSTRUCTIONS>
-    [02] <COLLABORATION_MODE>
+    [02] <tools>
+        Deferred tool namespaces:
+        - message_user: Ask the user questions.
+        </tools>
 03:message/developer:
     <MULTI_AGENT_ROLE>
 04:message/developer:

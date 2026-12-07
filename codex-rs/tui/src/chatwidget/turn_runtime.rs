@@ -152,19 +152,13 @@ impl ChatWidget {
         });
         // For desktop notifications: prefer the notification payload, fall back to
         // the item-level copy source if present, otherwise send an empty string.
+        let committed = self.transcript.committed_turn_response.take();
         let notification_response = sanitized_last_agent_message
             .as_ref()
             .filter(|message| !message.is_empty())
             .cloned()
-            .or_else(|| {
-                if self.transcript.saw_copy_source_this_turn {
-                    self.transcript.last_agent_markdown.clone()
-                } else {
-                    None
-                }
-            })
+            .or_else(|| committed.map(|(_, text)| text))
             .unwrap_or_default();
-        self.transcript.saw_copy_source_this_turn = false;
         // If a stream is currently active, finalize it.
         self.flush_answer_and_plan_streams();
         self.flush_interrupt_activity();
@@ -230,24 +224,38 @@ impl ChatWidget {
         }
         if !from_replay {
             // Emit a notification only when the live agent is waiting for the user.
-            let follow_up_started = self.maybe_send_next_queued_input();
-            let active_goal_continuing = self
-                .current_goal_status
-                .as_ref()
-                .is_some_and(GoalStatusState::is_active);
-            if !follow_up_started
-                && !active_goal_continuing
-                && !self
-                    .turn_lifecycle
-                    .last_turn_id
-                    .as_deref()
-                    .is_some_and(|turn_id| self.should_hide_realtime_delegation(turn_id))
+            if !self.maybe_send_next_queued_input()
+                && self.can_notify_turn_complete(self.last_turn_id())
             {
                 self.notify(Notification::AgentTurnComplete {
                     response: notification_response,
                 });
             }
             self.maybe_show_pending_rate_limit_prompt();
+        }
+    }
+
+    fn can_notify_turn_complete(&self, turn_id: Option<&str>) -> bool {
+        !self
+            .current_goal_status
+            .as_ref()
+            .is_some_and(GoalStatusState::is_active)
+            && !turn_id.is_some_and(|id| self.should_hide_realtime_delegation(id))
+    }
+
+    pub(crate) fn finish_cloud_handoff(
+        &mut self,
+        active_turn: Option<&str>,
+        latest_turn: Option<&str>,
+    ) {
+        let intercepted = self.intercepted_cloud_completion.take();
+        if active_turn.is_none()
+            && !self.maybe_send_next_queued_input()
+            && let Some((id, Some(response))) = intercepted
+            && latest_turn == Some(id.as_str())
+            && self.can_notify_turn_complete(latest_turn)
+        {
+            self.notify(Notification::AgentTurnComplete { response });
         }
     }
 
@@ -435,10 +443,11 @@ impl ChatWidget {
     pub(super) fn cyber_policy_notice(&self) -> crate::daybreak::Notice {
         let can_enable_daybreak =
             self.daybreak_account_eligible() && !self.side_conversation_active();
+        let (model, _) = self.selected_model_and_effort();
         crate::daybreak::notice_for_setting(
-            &self.model_catalog.models,
-            self.current_model(),
-            self.daybreak_enabled && can_enable_daybreak,
+            self.model_catalog.models(),
+            &model,
+            self.daybreak_enabled_for_model(&model) && can_enable_daybreak,
             can_enable_daybreak,
         )
     }

@@ -15,7 +15,6 @@ use resume_permit::ResumePermit;
 mod thread_resume_account;
 
 use super::persisted_resume_settings::PersistedResumeSettings;
-use super::persisted_resume_settings::latest_owned_thread_settings;
 use super::persisted_resume_settings::latest_persisted_model_settings;
 use super::thread_enrichment::enrich_loaded_threads;
 use super::thread_fork_goal::inherit_thread_goal_snapshot;
@@ -40,6 +39,7 @@ use codex_app_server_protocol::ThreadRevertResponse;
 use codex_app_server_protocol::ThreadRevertedNotification;
 use codex_app_server_protocol::ThreadSampleParams;
 use codex_app_server_protocol::ThreadSampleResponse;
+use codex_app_server_protocol::ThreadSearchPartialNotification;
 use codex_app_server_protocol::ThreadSection;
 use codex_app_server_protocol::ThreadSectionAppearance;
 use codex_app_server_protocol::ThreadSectionChangedNotification;
@@ -57,13 +57,26 @@ use codex_protocol::protocol::ThreadHistoryMode;
 use codex_thread_store::LocalHistoryAccount;
 use codex_thread_store::PendingDaybreakPreference;
 use codex_thread_store::PersistContext;
+use codex_thread_store::StoredThreadSearchResult;
+use codex_thread_store::ThreadSearchObserver;
+use codex_thread_store::ThreadSearchSourceKind;
+use codex_utils_path_uri::LegacyAppPathString;
 use std::ops::ControlFlow;
+use tokio::sync::mpsc;
 
 pub(super) const THREAD_LIST_DEFAULT_LIMIT: usize = 25;
 pub(super) const THREAD_LIST_MAX_LIMIT: usize = 100;
 const THREAD_LIST_MAX_FILTER_IDS: usize = 100;
 const PAGINATED_FULL_HISTORY_DEPRECATION_SUMMARY: &str = "Full-history hydration is deprecated for paginated threads; use `excludeTurns: true`, then page with `thread/turns/list` and `thread/items/list`.";
 const PAGINATED_THREAD_READ_DEPRECATION_SUMMARY: &str = "Full-history hydration is deprecated for paginated threads; omit `includeTurns` or set it to `false`, then page with `thread/turns/list` and `thread/items/list`.";
+
+const MAX_STREAM_SEARCH_TERM_BYTES: usize = 64 * 1024;
+
+#[derive(Clone, Copy)]
+pub(crate) enum ThreadSearchDelivery {
+    FinalOnly,
+    Streaming,
+}
 
 async fn stage_pending_thread_metadata(
     thread_manager: &ThreadManager,
@@ -151,11 +164,30 @@ struct ThreadRevertRuntimeSnapshot {
     client_mcp_extensions: ClientMcpExtensions,
 }
 
+fn native_runtime_workspace_roots(
+    roots: Vec<LegacyAppPathString>,
+) -> Result<Vec<AbsolutePathBuf>, JSONRPCErrorError> {
+    let roots = roots
+        .into_iter()
+        .map(|root| {
+            if !root.as_path().is_absolute() {
+                return Err(invalid_request(format!(
+                    "invalid runtimeWorkspaceRoots: path is not absolute: {}",
+                    root.as_str(),
+                )));
+            }
+            AbsolutePathBuf::try_from(root)
+                .map_err(|err| invalid_request(format!("invalid runtimeWorkspaceRoots: {err}")))
+        })
+        .collect::<Result<_, _>>()?;
+    Ok(resolve_runtime_workspace_roots(roots))
+}
+
 fn collect_resume_override_mismatches(
     request: &ThreadResumeParams,
     config_snapshot: &ThreadConfigSnapshot,
     selected_service_tier: Option<&str>,
-) -> Vec<String> {
+) -> Result<Vec<String>, JSONRPCErrorError> {
     let mut mismatch_details = Vec::new();
 
     if let Some(requested_model) = request.model.as_deref()
@@ -193,7 +225,8 @@ fn collect_resume_override_mismatches(
         }
     }
     if let Some(requested_runtime_workspace_roots) = request.runtime_workspace_roots.as_ref() {
-        let requested_runtime_workspace_roots = requested_runtime_workspace_roots.to_vec();
+        let requested_runtime_workspace_roots =
+            native_runtime_workspace_roots(requested_runtime_workspace_roots.to_vec())?;
         if requested_runtime_workspace_roots != config_snapshot.workspace_roots {
             mismatch_details.push(format!(
                 "runtime_workspace_roots requested={requested_runtime_workspace_roots:?} active={:?}",
@@ -266,7 +299,7 @@ fn collect_resume_override_mismatches(
             "developerInstructions override was provided and ignored while running".to_string(),
         );
     }
-    mismatch_details
+    Ok(mismatch_details)
 }
 
 fn merge_persisted_resume_metadata(
@@ -683,6 +716,7 @@ impl ThreadRequestProcessor {
 
     pub(crate) async fn thread_sample(
         &self,
+        request_id: &ConnectionRequestId,
         params: ThreadSampleParams,
         rpc_gate: Arc<ConnectionRpcGate>,
         context: RequestContext,
@@ -710,6 +744,8 @@ impl ThreadRequestProcessor {
             },
             &self.background_tasks,
             rpc_gate,
+            &self.outgoing,
+            request_id,
         )
         .await
     }
@@ -967,10 +1003,12 @@ impl ThreadRequestProcessor {
     pub(crate) async fn thread_search(
         &self,
         params: ThreadSearchParams,
-    ) -> Result<Option<ClientResponsePayload>, JSONRPCErrorError> {
-        self.thread_search_response_inner(params)
+        request_id: ConnectionRequestId,
+        cancellation: CancellationToken,
+        delivery: ThreadSearchDelivery,
+    ) -> Result<ThreadSearchResponse, JSONRPCErrorError> {
+        self.thread_search_response_inner(params, request_id, cancellation, delivery)
             .await
-            .map(|response| Some(response.into()))
     }
 
     pub(crate) async fn thread_search_occurrences(
@@ -1234,6 +1272,7 @@ impl ThreadRequestProcessor {
     fn listener_task_context(&self) -> ListenerTaskContext {
         ListenerTaskContext {
             thread_manager: Arc::clone(&self.thread_manager),
+            thread_store: Arc::clone(&self.thread_store),
             thread_state_manager: self.thread_state_manager.clone(),
             outgoing: Arc::clone(&self.outgoing),
             pending_thread_unloads: Arc::clone(&self.pending_thread_unloads),
@@ -1284,6 +1323,7 @@ impl ThreadRequestProcessor {
         request_context: RequestContext,
     ) -> Result<(), JSONRPCErrorError> {
         let ThreadStartParams {
+            use_search_mcp,
             model,
             model_provider,
             allow_provider_model_fallback,
@@ -1310,6 +1350,7 @@ impl ThreadRequestProcessor {
             thread_source,
             project_id,
             daybreak_enabled,
+            daybreak_program_propagation_enrolled,
             environments,
         } = params;
         if matches!(
@@ -1344,7 +1385,9 @@ impl ThreadRequestProcessor {
                 return Err(invalid_request(format!("project not found: {project_id}")));
             }
         }
-        let runtime_workspace_roots = runtime_workspace_roots.map(resolve_runtime_workspace_roots);
+        let runtime_workspace_roots = runtime_workspace_roots
+            .map(native_runtime_workspace_roots)
+            .transpose()?;
         let environment_requests =
             resolve_turn_environment_requests(self.thread_manager.as_ref(), environments)?;
         let mut typesafe_overrides = self.build_thread_config_overrides(
@@ -1361,17 +1404,9 @@ impl ThreadRequestProcessor {
             developer_instructions,
             personality,
         );
+        typesafe_overrides.use_search_mcp = use_search_mcp;
         typesafe_overrides.ephemeral = ephemeral;
-        let listener_task_context = ListenerTaskContext {
-            thread_manager: Arc::clone(&self.thread_manager),
-            thread_state_manager: self.thread_state_manager.clone(),
-            outgoing: Arc::clone(&self.outgoing),
-            pending_thread_unloads: Arc::clone(&self.pending_thread_unloads),
-            thread_watch_manager: self.thread_watch_manager.clone(),
-            codex_home: self.config.codex_home.to_path_buf(),
-            skills_watcher: Arc::clone(&self.skills_watcher),
-            turn_cost_worker: self.turn_cost_worker.clone(),
-        };
+        let listener_task_context = self.listener_task_context();
         let request_trace = request_context.request_trace();
         let config_manager = self.config_manager.clone();
         let thread_store = Arc::clone(&self.thread_store);
@@ -1396,6 +1431,7 @@ impl ThreadRequestProcessor {
                 thread_source.map(Into::into),
                 project_id,
                 daybreak_enabled,
+                daybreak_program_propagation_enrolled,
                 environment_requests,
                 service_name,
                 allow_provider_model_fallback,
@@ -1478,6 +1514,7 @@ impl ThreadRequestProcessor {
         thread_source: Option<codex_protocol::protocol::ThreadSource>,
         project_id: Option<String>,
         daybreak_enabled: Option<bool>,
+        daybreak_program_propagation_enrolled: Option<bool>,
         environment_requests: Option<Vec<TurnEnvironmentRequest>>,
         service_name: Option<String>,
         allow_provider_model_fallback: bool,
@@ -1613,6 +1650,9 @@ impl ThreadRequestProcessor {
                 .then_some(ThreadHistoryMode::Paginated)
         });
         let mut thread_extension_init = ExtensionDataInit::new();
+        if experimental_raw_events {
+            thread_extension_init.insert(codex_core::UsageAttributionPolicy::Retain);
+        }
         if !selected_capability_roots.is_empty() {
             thread_extension_init.insert(selected_capability_roots);
         }
@@ -1659,6 +1699,8 @@ impl ThreadRequestProcessor {
                 parent_trace: request_trace,
                 environments: Some(environment_requests),
                 thread_extension_init,
+                prevent_daybreak_program_propagation_enrollment:
+                    daybreak_program_propagation_enrolled == Some(false),
                 client_mcp_extensions,
                 ..start_options
             })
@@ -1669,10 +1711,7 @@ impl ThreadRequestProcessor {
             ))
             .await;
         let NewThread {
-            thread_id,
-            thread,
-            session_configured,
-            ..
+            thread_id, thread, ..
         } = match new_thread {
             Ok(new_thread) => new_thread,
             Err(err) => {
@@ -1712,13 +1751,7 @@ impl ThreadRequestProcessor {
                 otel.name = "app_server.thread_start.config_snapshot",
             ))
             .await;
-        let mut thread = build_thread_from_snapshot(
-            thread_id,
-            session_configured.session_id.to_string(),
-            thread.multi_agent_version(),
-            &config_snapshot,
-            session_configured.rollout_path.clone(),
-        );
+        let mut thread = build_thread_from_loaded_snapshot(&thread, &config_snapshot)?;
         thread.project_id = project_id.clone();
         thread.daybreak_enabled = daybreak_enabled;
 
@@ -1763,7 +1796,7 @@ impl ThreadRequestProcessor {
         );
 
         let sandbox = config_snapshot.sandbox_policy().into();
-        let cwd = config_snapshot.cwd().clone();
+        let cwd = thread.cwd.clone();
         let active_permission_profile =
             thread_response_active_permission_profile(config_snapshot.active_permission_profile);
         let thread_originator = config_snapshot.originator.clone();
@@ -1775,7 +1808,9 @@ impl ThreadRequestProcessor {
             model_provider: config_snapshot.model_provider_id,
             service_tier: config_snapshot.service_tier,
             cwd,
-            runtime_workspace_roots: config_snapshot.workspace_roots,
+            runtime_workspace_roots: LegacyAppPathString::from_abs_paths(
+                &config_snapshot.workspace_roots,
+            ),
             instruction_sources,
             approval_policy: config_snapshot.approval_policy.into(),
             approvals_reviewer: config_snapshot.approvals_reviewer.into(),
@@ -2199,11 +2234,11 @@ impl ThreadRequestProcessor {
             updated_thread,
             self.config.model_provider_id.as_str(),
             &self.config.cwd,
-        );
+        )?;
         if let Ok(loaded_thread) = self.thread_manager.get_thread(thread_uuid).await {
             thread.session_id = loaded_thread.startup_metadata().session_id.to_string();
             let config_snapshot = loaded_thread.config_snapshot().await;
-            apply_live_thread_settings(&mut thread, &config_snapshot);
+            apply_live_thread_settings(&mut thread, &loaded_thread, &config_snapshot);
         }
         self.attach_thread_name(thread_uuid, &mut thread).await;
         thread.status = resolve_thread_status(
@@ -2257,11 +2292,11 @@ impl ThreadRequestProcessor {
             .await
             .map_err(|err| thread_store_mutation_error("unarchive", err))?;
         let (mut thread, _) =
-            thread_from_stored_thread(stored_thread, fallback_provider.as_str(), &self.config.cwd);
+            thread_from_stored_thread(stored_thread, fallback_provider.as_str(), &self.config.cwd)?;
 
         if let Ok(loaded_thread) = self.thread_manager.get_thread(thread_id).await {
             let config_snapshot = loaded_thread.config_snapshot().await;
-            apply_live_thread_settings(&mut thread, &config_snapshot);
+            apply_live_thread_settings(&mut thread, &loaded_thread, &config_snapshot);
         }
         thread.status = resolve_thread_status(
             self.thread_watch_manager
@@ -2298,20 +2333,13 @@ impl ThreadRequestProcessor {
                 "thread/revert only supports paginated threads",
             ));
         }
-        let mut config = thread.config().await.as_ref().clone();
         // Give the replacement its own pending lifetime before removal revokes the old runtime.
-        let ema_cancellation = config
+        let ema_cancellation = thread
+            .config()
+            .await
             .config_layer_stack
             .mcp_ema_cancellation()
             .for_startup();
-        config.config_layer_stack = config
-            .config_layer_stack
-            .with_mcp_ema_cancellation(ema_cancellation);
-        let runtime_snapshot = ThreadRevertRuntimeSnapshot {
-            config,
-            settings: thread.restorable_thread_settings().await,
-            client_mcp_extensions: thread.client_mcp_extensions(),
-        };
 
         // Subscribe before shutdown so a pending idle unload either rejects this request or can
         // no longer race the replacement runtime. The same listener then drains Core's shutdown
@@ -2369,6 +2397,18 @@ impl ThreadRequestProcessor {
                 "thread {thread_id} listener stopped before draining shutdown events"
             ))
         })?;
+        // Shutdown drains accepted settings changes. Capture their final values
+        // before replacing the runtime, even if the user reverted during a save.
+        let mut config = thread.config().await.as_ref().clone();
+        config.config_layer_stack = config
+            .config_layer_stack
+            .with_mcp_ema_cancellation(ema_cancellation);
+        let runtime_snapshot = ThreadRevertRuntimeSnapshot {
+            config,
+            settings: thread.restorable_thread_settings().await,
+            client_mcp_extensions: thread.client_mcp_extensions(),
+        };
+
         // The listener is drained: even an interrupted turn is durable now. Inspect only the
         // suffix being reverted and remember the revision, not a collection of turn IDs.
         let receipt_to_retire = async {
@@ -2491,9 +2531,14 @@ impl ThreadRequestProcessor {
     ) -> Result<ThreadRevertResponse, JSONRPCErrorError> {
         let ThreadRevertRuntimeSnapshot {
             mut config,
-            settings,
+            mut settings,
             client_mcp_extensions,
         } = runtime_snapshot;
+        // Resolve the saved reviewer request against the replacement's Guardian policy at startup.
+        config.requested_approvals_reviewer = settings
+            .requested_approvals_reviewer
+            .or(settings.approvals_reviewer);
+        settings.approvals_reviewer = None;
         if let Some(collaboration_mode) = settings.collaboration_mode.as_ref() {
             config.model = Some(collaboration_mode.model().to_string());
         }
@@ -2566,6 +2611,23 @@ impl ThreadRequestProcessor {
                 "rollout path missing after reloading thread {thread_id}"
             ))
         })?;
+        // Revert can drop a session-only override. Refresh subscribers before they
+        // see thread/reverted and send their cached settings back on the next turn.
+        if let Some(notification) =
+            thread_settings_updated_notification(thread_id, &codex_thread).await
+        {
+            let subscribers = self
+                .thread_state_manager
+                .subscribed_connection_ids(thread_id)
+                .await;
+            ThreadScopedOutgoingMessageSender::new(
+                Arc::clone(&self.outgoing),
+                subscribers,
+                thread_id,
+            )
+            .send_server_notification(ServerNotification::ThreadSettingsUpdated(notification))
+            .await;
+        }
         // Revert keeps the existing thread state and subscriptions across the internal reload.
         // Start the replacement listener from that state instead of depending on the requesting
         // connection still being open.
@@ -2917,7 +2979,7 @@ impl ThreadRequestProcessor {
                 stored_thread,
                 fallback_provider.as_str(),
                 &self.config.cwd,
-            );
+            )?;
             data.push(thread);
         }
 
@@ -2940,6 +3002,9 @@ impl ThreadRequestProcessor {
     async fn thread_search_response_inner(
         &self,
         params: ThreadSearchParams,
+        request_id: ConnectionRequestId,
+        cancellation: CancellationToken,
+        delivery: ThreadSearchDelivery,
     ) -> Result<ThreadSearchResponse, JSONRPCErrorError> {
         let ThreadSearchParams {
             include_attached_threads,
@@ -2956,6 +3021,13 @@ impl ThreadRequestProcessor {
         let search_term = (!search_term.is_empty())
             .then_some(search_term)
             .ok_or_else(|| invalid_request("thread/search requires a non-empty searchTerm"))?;
+        if matches!(delivery, ThreadSearchDelivery::Streaming)
+            && search_term.len() > MAX_STREAM_SEARCH_TERM_BYTES
+        {
+            return Err(invalid_params(format!(
+                "thread/search/stream searchTerm exceeds {MAX_STREAM_SEARCH_TERM_BYTES} UTF-8 bytes"
+            )));
+        }
         let requested_page_size = limit
             .map(|value| value as usize)
             .unwrap_or(THREAD_LIST_DEFAULT_LIMIT)
@@ -2967,66 +3039,117 @@ impl ThreadRequestProcessor {
         };
         let store_sort_direction = sort_direction.unwrap_or(SortDirection::Desc);
         let (allowed_sources, source_kind_filter) = compute_source_filters(source_kinds);
-        let mut cursor_obj = cursor;
-        let mut last_cursor = cursor_obj.clone();
-        let mut remaining = requested_page_size;
-        let account = self.local_history_account(current_account_only);
-        let mut search_results = Vec::with_capacity(requested_page_size);
-        let mut next_cursor = None;
-
-        while remaining > 0 {
-            let page = self
-                .thread_store
-                .search_threads(StoreSearchThreadsParams {
-                    include_attached_threads,
-                    account: account.clone(),
-                    page_size: remaining.min(THREAD_LIST_MAX_LIMIT),
-                    cursor: cursor_obj.clone(),
-                    sort_key: store_sort_key,
-                    sort_direction: match store_sort_direction {
-                        SortDirection::Asc => StoreSortDirection::Asc,
-                        SortDirection::Desc => StoreSortDirection::Desc,
-                    },
-                    allowed_sources: allowed_sources.clone(),
-                    archived: archived.unwrap_or(false),
-                    search_term: search_term.clone(),
+        let source_kinds = source_kind_filter.map(|kinds| {
+            kinds
+                .into_iter()
+                .map(|kind| match kind {
+                    ThreadSourceKind::Cli => ThreadSearchSourceKind::Cli,
+                    ThreadSourceKind::VsCode => ThreadSearchSourceKind::VsCode,
+                    ThreadSourceKind::Exec => ThreadSearchSourceKind::Exec,
+                    ThreadSourceKind::AppServer => ThreadSearchSourceKind::AppServer,
+                    ThreadSourceKind::SubAgent => ThreadSearchSourceKind::SubAgent,
+                    ThreadSourceKind::SubAgentReview => ThreadSearchSourceKind::SubAgentReview,
+                    ThreadSourceKind::SubAgentCompact => ThreadSearchSourceKind::SubAgentCompact,
+                    ThreadSourceKind::SubAgentThreadSpawn => {
+                        ThreadSearchSourceKind::SubAgentThreadSpawn
+                    }
+                    ThreadSourceKind::SubAgentOther => ThreadSearchSourceKind::SubAgentOther,
+                    ThreadSourceKind::Unknown => ThreadSearchSourceKind::Unknown,
                 })
-                .await
-                .map_err(thread_store_list_error)?;
-
-            for result in page.items {
-                let source = with_thread_spawn_agent_metadata(
-                    result.thread.source.clone(),
-                    result.thread.agent_nickname.clone(),
-                    result.thread.agent_role.clone(),
-                );
-                if source_kind_filter
-                    .as_ref()
-                    .is_none_or(|filter| source_kind_matches(&source, filter))
-                {
-                    search_results.push(result);
-                    if search_results.len() >= requested_page_size {
-                        break;
+                .collect()
+        });
+        let account = self.local_history_account(current_account_only);
+        let (progress, mut batches) = if matches!(delivery, ThreadSearchDelivery::Streaming) {
+            let (sender, receiver) = mpsc::channel(2);
+            (Some(sender), Some(receiver))
+        } else {
+            (None, None)
+        };
+        let search = self.thread_store.search_threads_observed(
+            StoreSearchThreadsParams {
+                include_attached_threads,
+                account,
+                page_size: requested_page_size,
+                cursor,
+                sort_key: store_sort_key,
+                sort_direction: match store_sort_direction {
+                    SortDirection::Asc => StoreSortDirection::Asc,
+                    SortDirection::Desc => StoreSortDirection::Desc,
+                },
+                allowed_sources,
+                source_kinds,
+                archived: archived.unwrap_or(false),
+                search_term,
+            },
+            ThreadSearchObserver {
+                progress,
+                cancelled: Box::pin(cancellation.clone().cancelled_owned()),
+            },
+        );
+        tokio::pin!(search);
+        let mut emitted = HashSet::new();
+        let page = loop {
+            tokio::select! {
+                biased;
+                page = &mut search => break page,
+                batch = async {
+                    match &mut batches {
+                        Some(receiver) => receiver.recv().await,
+                        None => std::future::pending().await,
+                    }
+                } => {
+                    let Some(batch) = batch else {
+                        batches = None;
+                        continue;
+                    };
+                    let mut batch_ids = HashSet::new();
+                    let mut accepted = Vec::new();
+                    for result in batch {
+                        let id = result.thread.thread_id;
+                        if !emitted.contains(&id) && batch_ids.insert(id) {
+                            accepted.push(result);
+                            if accepted.len() == requested_page_size.saturating_sub(emitted.len()) {
+                                break;
+                            }
+                        }
+                    }
+                    let batch = accepted;
+                    if batch.is_empty() {
+                        continue;
+                    }
+                    let data = tokio::select! {
+                        biased;
+                        page = &mut search => break page,
+                        data = self.thread_search_provisional_rows(batch) => data?,
+                    };
+                    if self.outgoing.try_send_server_notification(
+                        crate::outgoing_message::NotificationTarget::Connection(request_id.connection_id),
+                        ServerNotification::ThreadSearchPartial(ThreadSearchPartialNotification {
+                            request_id: request_id.request_id.clone(),
+                            data,
+                        }),
+                    ) {
+                        emitted.extend(batch_ids);
+                    }
+                    if emitted.len() >= requested_page_size {
+                        batches = None;
                     }
                 }
             }
-
-            remaining = requested_page_size.saturating_sub(search_results.len());
-            next_cursor = page.next_cursor;
-            if remaining == 0 {
-                break;
-            }
-
-            let Some(cursor_val) = next_cursor.clone() else {
-                break;
-            };
-            if last_cursor.as_ref() == Some(&cursor_val) {
-                next_cursor = None;
-                break;
-            }
-            last_cursor = Some(cursor_val.clone());
-            cursor_obj = Some(cursor_val);
+        };
+        if cancellation.is_cancelled() {
+            return Err(invalid_request("thread search cancelled"));
         }
+        let page = page.map_err(|err| match err {
+            ThreadStoreError::InvalidRequest { message }
+                if matches!(delivery, ThreadSearchDelivery::Streaming) =>
+            {
+                invalid_params(message)
+            }
+            err => thread_store_list_error(err),
+        })?;
+        let search_results = page.items;
+        let next_cursor = page.next_cursor;
 
         let backwards_cursor = search_results.first().and_then(|result| {
             thread_backwards_cursor_for_sort_key(
@@ -3035,20 +3158,60 @@ impl ThreadRequestProcessor {
                 store_sort_direction,
             )
         });
-        let fallback_provider = self.config.model_provider_id.clone();
+        let data = tokio::select! {
+            biased;
+            () = cancellation.cancelled() => return Err(invalid_request("thread search cancelled")),
+            data = self.thread_search_rows(search_results) => data?,
+        };
+        Ok(ThreadSearchResponse {
+            data,
+            next_cursor,
+            backwards_cursor,
+        })
+    }
+
+    fn thread_search_stored_rows(
+        &self,
+        search_results: Vec<StoredThreadSearchResult>,
+    ) -> Result<Vec<ThreadSearchResult>, JSONRPCErrorError> {
         let mut data = Vec::with_capacity(search_results.len());
         for result in search_results {
             let (thread, _) = thread_from_stored_thread(
                 result.thread,
-                fallback_provider.as_str(),
+                &self.config.model_provider_id,
                 &self.config.cwd,
-            );
+            )?;
             data.push(ThreadSearchResult {
                 thread,
                 snippet: result.snippet,
             });
         }
 
+        Ok(data)
+    }
+
+    async fn thread_search_provisional_rows(
+        &self,
+        search_results: Vec<StoredThreadSearchResult>,
+    ) -> Result<Vec<ThreadSearchResult>, JSONRPCErrorError> {
+        let mut data = self.thread_search_stored_rows(search_results)?;
+        let statuses = self
+            .thread_watch_manager
+            .loaded_statuses_for_threads(data.iter().map(|result| result.thread.id.clone()))
+            .await;
+        for result in &mut data {
+            if let Some(status) = statuses.get(&result.thread.id) {
+                result.thread.status = status.clone();
+            }
+        }
+        Ok(data)
+    }
+
+    async fn thread_search_rows(
+        &self,
+        search_results: Vec<StoredThreadSearchResult>,
+    ) -> Result<Vec<ThreadSearchResult>, JSONRPCErrorError> {
+        let mut data = self.thread_search_stored_rows(search_results)?;
         enrich_loaded_threads(
             &self.thread_manager,
             &self.thread_watch_manager,
@@ -3057,11 +3220,7 @@ impl ThreadRequestProcessor {
         )
         .await;
 
-        Ok(ThreadSearchResponse {
-            data,
-            next_cursor,
-            backwards_cursor,
-        })
+        Ok(data)
     }
 
     async fn thread_loaded_list_response_inner(
@@ -3202,7 +3361,8 @@ impl ThreadRequestProcessor {
             };
             if matches!(stored_thread.history_mode, ThreadHistoryMode::Paginated) {
                 let (mut thread, _) =
-                    thread_from_stored_thread(stored_thread, fallback_provider, &self.config.cwd);
+                    thread_from_stored_thread(stored_thread, fallback_provider, &self.config.cwd)
+                        .map_err(ThreadReadViewError::JsonRpc)?;
                 thread.turns = self
                     .paginated_thread_full_turns(thread_id)
                     .await
@@ -3217,7 +3377,8 @@ impl ThreadRequestProcessor {
             return Ok(None);
         };
         let (mut thread, history) =
-            thread_from_stored_thread(stored_thread, fallback_provider, &self.config.cwd);
+            thread_from_stored_thread(stored_thread, fallback_provider, &self.config.cwd)
+                .map_err(ThreadReadViewError::JsonRpc)?;
         if include_turns && let Some(history) = history {
             thread.turns = build_legacy_api_turns_from_rollout_items(&history.items);
         }
@@ -3259,16 +3420,21 @@ impl ThreadRequestProcessor {
         include_turns: bool,
         loaded_thread: &CodexThread,
     ) -> Result<Thread, ThreadReadViewError> {
+        if loaded_thread.config().await.ephemeral {
+            if include_turns {
+                return Err(ThreadReadViewError::InvalidRequest(
+                    "ephemeral threads do not support includeTurns".to_string(),
+                ));
+            }
+            let config_snapshot = loaded_thread.configured_snapshot().await;
+            return build_thread_from_loaded_snapshot(loaded_thread, &config_snapshot)
+                .map_err(ThreadReadViewError::JsonRpc);
+        }
+
         let persisted = self
             .load_persisted_thread_for_read(thread_id, /*include_turns*/ false)
             .await?;
-        let config_snapshot = loaded_thread.config_snapshot().await;
-        if include_turns && config_snapshot.ephemeral {
-            return Err(ThreadReadViewError::InvalidRequest(
-                "ephemeral threads do not support includeTurns".to_string(),
-            ));
-        }
-
+        let config_snapshot = loaded_thread.configured_snapshot().await;
         let mut thread = if let Some(mut thread) = persisted {
             if thread.path.is_none() {
                 thread.path = loaded_thread.rollout_path();
@@ -3279,7 +3445,7 @@ impl ThreadRequestProcessor {
                 loaded_thread.multi_agent_version(),
                 &config_snapshot.session_source,
             ));
-            apply_live_thread_settings(&mut thread, &config_snapshot);
+            apply_live_thread_settings(&mut thread, loaded_thread, &config_snapshot);
             if !include_turns {
                 if let Some(title) = display_thread_title(
                     thread.history_mode,
@@ -3292,7 +3458,8 @@ impl ThreadRequestProcessor {
             }
             thread
         } else {
-            build_thread_from_loaded_snapshot(thread_id, &config_snapshot, loaded_thread)
+            build_thread_from_loaded_snapshot(loaded_thread, &config_snapshot)
+                .map_err(ThreadReadViewError::JsonRpc)?
         };
         self.attach_thread_name(thread_id, &mut thread).await;
         if include_turns {
@@ -3998,6 +4165,7 @@ impl ThreadRequestProcessor {
         };
 
         let ThreadResumeParams {
+            use_search_mcp,
             thread_id,
             history,
             path,
@@ -4184,16 +4352,13 @@ impl ThreadRequestProcessor {
         permit.finish_probe();
         // Copied or referenced history can contain another thread's settings. Only snapshots
         // explicitly owned by this thread can restore its cwd and workspace folders.
-        let history_settings = if let InitialHistory::Resumed(resumed) = &thread_history {
-            latest_owned_thread_settings(&resumed.history, resumed.conversation_id)
-        } else {
-            None
-        };
+        let history_settings = thread_history.resumed_thread_settings();
         let history_cwd = history_settings
             .map(|settings| settings.cwd.to_path_buf())
             .or_else(|| thread_history.session_cwd());
-        let mut runtime_workspace_roots =
-            runtime_workspace_roots.map(resolve_runtime_workspace_roots);
+        let mut runtime_workspace_roots = runtime_workspace_roots
+            .map(native_runtime_workspace_roots)
+            .transpose()?;
         if runtime_workspace_roots.is_none() {
             // A retained owned snapshot is authoritative. Only use startup metadata when
             // no such snapshot exists; missing roots do not resurrect an older selection.
@@ -4256,6 +4421,7 @@ impl ThreadRequestProcessor {
             developer_instructions,
             personality,
         );
+        typesafe_overrides.use_search_mcp = use_search_mcp;
         if typesafe_overrides.approval_policy.is_none()
             && let Some(value) = request_overrides
                 .as_mut()
@@ -4578,8 +4744,10 @@ impl ThreadRequestProcessor {
                     model: session_configured.model,
                     model_provider: session_configured.model_provider_id,
                     service_tier: session_configured.service_tier,
-                    cwd: session_configured.cwd,
-                    runtime_workspace_roots: config_snapshot.workspace_roots,
+                    cwd: thread_cwd_for_api(&session_configured.cwd)?,
+                    runtime_workspace_roots: LegacyAppPathString::from_abs_paths(
+                        &config_snapshot.workspace_roots,
+                    ),
                     instruction_sources,
                     approval_policy: session_configured.approval_policy.into(),
                     approvals_reviewer: session_configured.approvals_reviewer.into(),
@@ -4762,7 +4930,7 @@ impl ThreadRequestProcessor {
                 params,
                 &config_snapshot,
                 selected_service_tier.as_deref(),
-            );
+            )?;
             if !mismatch_details.is_empty() {
                 let has_subscribers = !self
                     .thread_state_manager
@@ -4890,10 +5058,10 @@ impl ThreadRequestProcessor {
                 source_thread,
                 config_snapshot.model_provider_id.as_str(),
                 /*include_turns*/ false,
-            );
+            )?;
             thread_summary.session_id = existing_thread.startup_metadata().session_id.to_string();
             thread_summary.thread_source = config_snapshot.thread_source.clone().map(Into::into);
-            apply_live_thread_settings(&mut thread_summary, &config_snapshot);
+            apply_live_thread_settings(&mut thread_summary, &existing_thread, &config_snapshot);
             thread_summary.can_accept_direct_input = Some(can_accept_direct_input(
                 existing_thread.multi_agent_version(),
                 &config_snapshot.session_source,
@@ -5158,9 +5326,9 @@ impl ThreadRequestProcessor {
         stored_thread: StoredThread,
         fallback_provider: &str,
         include_turns: bool,
-    ) -> Thread {
+    ) -> Result<Thread, JSONRPCErrorError> {
         let (mut thread, history) =
-            thread_from_stored_thread(stored_thread, fallback_provider, &self.config.cwd);
+            thread_from_stored_thread(stored_thread, fallback_provider, &self.config.cwd)?;
         if include_turns && let Some(history) = history {
             populate_thread_turns_from_history(
                 &mut thread,
@@ -5168,7 +5336,7 @@ impl ThreadRequestProcessor {
                 /*active_turn*/ None,
             );
         }
-        thread
+        Ok(thread)
     }
 
     async fn read_stored_thread_for_new_fork(
@@ -5189,16 +5357,16 @@ impl ThreadRequestProcessor {
     async fn load_thread_from_resume_source_or_send_internal(
         &self,
         thread_id: ThreadId,
-        thread: &CodexThread,
+        loaded_thread: &CodexThread,
         thread_history: &InitialHistory,
         rollout_path: &Path,
         resume_source_thread: Option<StoredThread>,
         include_turns: bool,
     ) -> std::result::Result<Thread, String> {
-        let config_snapshot = thread.config_snapshot().await;
-        let session_id = thread.startup_metadata().session_id.to_string();
+        let config_snapshot = loaded_thread.config_snapshot().await;
+        let session_id = loaded_thread.startup_metadata().session_id.to_string();
         let can_accept_direct_input = can_accept_direct_input(
-            thread.multi_agent_version(),
+            loaded_thread.multi_agent_version(),
             &config_snapshot.session_source,
         );
         let thread = match thread_history {
@@ -5231,12 +5399,9 @@ impl ThreadRequestProcessor {
                                     ..stored_thread
                                 })
                         };
-                    Ok(thread_from_stored_thread(
-                        stored_thread,
-                        fallback_provider,
-                        &self.config.cwd,
-                    )
-                    .0)
+                    thread_from_stored_thread(stored_thread, fallback_provider, &self.config.cwd)
+                        .map(|(thread, _)| thread)
+                        .map_err(|error| error.message)
                 } else {
                     match self
                         .thread_store
@@ -5247,12 +5412,13 @@ impl ThreadRequestProcessor {
                         })
                         .await
                     {
-                        Ok(stored_thread) => Ok(thread_from_stored_thread(
+                        Ok(stored_thread) => thread_from_stored_thread(
                             stored_thread,
                             fallback_provider,
                             &self.config.cwd,
                         )
-                        .0),
+                        .map(|(thread, _)| thread)
+                        .map_err(|error| error.message),
                         Err(read_err) => {
                             Err(format!("failed to read thread from store: {read_err}"))
                         }
@@ -5260,13 +5426,8 @@ impl ThreadRequestProcessor {
                 }
             }
             InitialHistory::Forked(items) => {
-                let mut thread = build_thread_from_snapshot(
-                    thread_id,
-                    session_id.clone(),
-                    thread.multi_agent_version(),
-                    &config_snapshot,
-                    Some(rollout_path.into()),
-                );
+                let mut thread = build_thread_from_loaded_snapshot(loaded_thread, &config_snapshot)
+                    .map_err(|error| error.message)?;
                 thread.preview = preview_from_rollout_items(items);
                 Ok(thread)
             }
@@ -5275,7 +5436,7 @@ impl ThreadRequestProcessor {
             )),
         };
         let mut thread = thread?;
-        apply_live_thread_settings(&mut thread, &config_snapshot);
+        apply_live_thread_settings(&mut thread, loaded_thread, &config_snapshot);
         thread.can_accept_direct_input = Some(can_accept_direct_input);
         thread.id = thread_id.to_string();
         thread.session_id = session_id;
@@ -5324,7 +5485,8 @@ impl ThreadRequestProcessor {
                 "`experimentalDisablePredictionMcp` requires `experimentalPredictionMode: true`",
             ));
         }
-        let has_config_overrides = params.model.is_some()
+        let has_config_overrides = params.use_search_mcp.is_some()
+            || params.model.is_some()
             || params.model_provider.is_some()
             || params.service_tier.is_some()
             || params.cwd.is_some()
@@ -5350,6 +5512,7 @@ impl ThreadRequestProcessor {
             ));
         }
         let ThreadForkParams {
+            use_search_mcp,
             thread_id,
             experimental_prediction_mode,
             experimental_disable_prediction_mcp,
@@ -5578,7 +5741,9 @@ impl ThreadRequestProcessor {
         } else {
             Some(cli_overrides)
         };
-        let runtime_workspace_roots = runtime_workspace_roots.map(resolve_runtime_workspace_roots);
+        let runtime_workspace_roots = runtime_workspace_roots
+            .map(native_runtime_workspace_roots)
+            .transpose()?;
         let mut typesafe_overrides = self.build_thread_config_overrides(
             model,
             model_provider,
@@ -5593,6 +5758,7 @@ impl ThreadRequestProcessor {
             developer_instructions,
             /*personality*/ None,
         );
+        typesafe_overrides.use_search_mcp = use_search_mcp;
         typesafe_overrides.ephemeral = ephemeral.then_some(true);
         let restore_approval_policy = typesafe_overrides.approval_policy.is_none();
         let restore_approvals_reviewer = typesafe_overrides.approvals_reviewer.is_none()
@@ -5770,7 +5936,11 @@ impl ThreadRequestProcessor {
         };
         let new_thread = if let Some(prepared_fork) = prepared_fork {
             self.thread_manager
-                .fork_prepared_thread(fork_options, prepared_fork)
+                .fork_prepared_thread(
+                    fork_options,
+                    prepared_fork,
+                    codex_thread_store::InheritedHistoryVisibility::Full,
+                )
                 .await
         } else {
             self.thread_manager
@@ -5889,7 +6059,7 @@ impl ThreadRequestProcessor {
                 stored_thread,
                 fallback_model_provider.as_str(),
                 &self.config.cwd,
-            );
+            )?;
             if include_turns && let Some(history) = history.as_ref() {
                 populate_thread_turns_from_history(
                     &mut thread,
@@ -5909,13 +6079,7 @@ impl ThreadRequestProcessor {
             });
             (thread, token_usage_turn_id)
         } else {
-            let mut thread = build_thread_from_snapshot(
-                thread_id,
-                session_configured.session_id.to_string(),
-                forked_thread.multi_agent_version(),
-                &config_snapshot,
-                /*path*/ None,
-            );
+            let mut thread = build_thread_from_loaded_snapshot(&forked_thread, &config_snapshot)?;
             thread.preview = inherited_preview;
             thread.forked_from_id = Some(source_thread_id.to_string());
             thread.turns = ephemeral_turns;
@@ -5941,7 +6105,7 @@ impl ThreadRequestProcessor {
         ));
         thread.session_id = session_configured.session_id.to_string();
         thread.thread_source = config_snapshot.thread_source.clone().map(Into::into);
-        apply_live_thread_settings(&mut thread, &config_snapshot);
+        apply_live_thread_settings(&mut thread, &forked_thread, &config_snapshot);
         if thread.path.is_none() {
             thread.project_id = inherited_project_id.clone();
         }
@@ -5960,14 +6124,20 @@ impl ThreadRequestProcessor {
         let active_permission_profile =
             thread_response_active_permission_profile(config_snapshot.active_permission_profile);
         let thread_originator = config_snapshot.originator.clone();
+        let turns = std::mem::take(&mut thread.turns);
         let response = ThreadForkResponse {
-            thread: thread.clone(),
+            thread: Thread {
+                turns,
+                ..thread.clone()
+            },
             disabled_plugin_ids: config_snapshot.disabled_plugin_ids,
             model: config_snapshot.model.clone(),
             model_provider: session_configured.model_provider_id,
             service_tier: config_snapshot.service_tier.clone(),
-            cwd: session_configured.cwd,
-            runtime_workspace_roots: config_snapshot.workspace_roots,
+            cwd: thread_cwd_for_api(&session_configured.cwd)?,
+            runtime_workspace_roots: LegacyAppPathString::from_abs_paths(
+                &config_snapshot.workspace_roots,
+            ),
             instruction_sources,
             approval_policy: session_configured.approval_policy.into(),
             approvals_reviewer: session_configured.approvals_reviewer.into(),
@@ -6771,7 +6941,7 @@ fn thread_from_stored_thread(
     thread: StoredThread,
     fallback_provider: &str,
     fallback_cwd: &AbsolutePathBuf,
-) -> (Thread, Option<codex_thread_store::StoredThreadHistory>) {
+) -> Result<(Thread, Option<codex_thread_store::StoredThreadHistory>), JSONRPCErrorError> {
     let path = thread.rollout_path;
     let git_info = thread.git_info.map(|info| ApiGitInfo {
         sha: info.commit_hash.map(|sha| sha.0),
@@ -6829,7 +6999,7 @@ fn thread_from_stored_thread(
         recency_at: Some(thread.recency_at.timestamp()),
         status: ThreadStatus::NotLoaded,
         path,
-        cwd,
+        cwd: thread_cwd_for_api(&cwd)?,
         cli_version: thread.cli_version,
         originator: thread.originator,
         agent_nickname: source.get_nickname(),
@@ -6840,9 +7010,10 @@ fn thread_from_stored_thread(
         git_info,
         name: thread.name,
         daybreak_enabled: thread.daybreak_enabled,
+        daybreak_program_propagation_enrolled: None,
         turns: Vec::new(),
     };
-    (thread, history)
+    Ok((thread, history))
 }
 
 fn summary_from_stored_thread(
@@ -6888,80 +7059,6 @@ fn summary_from_stored_thread(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-#[cfg(test)]
-fn summary_from_state_db_metadata(
-    conversation_id: ThreadId,
-    path: PathBuf,
-    first_user_message: Option<String>,
-    preview: Option<String>,
-    timestamp: String,
-    updated_at: String,
-    model_provider: String,
-    cwd: PathBuf,
-    cli_version: String,
-    source: String,
-    _thread_source: Option<codex_protocol::protocol::ThreadSource>,
-    agent_nickname: Option<String>,
-    agent_role: Option<String>,
-    git_sha: Option<String>,
-    git_branch: Option<String>,
-    git_origin_url: Option<String>,
-) -> ConversationSummary {
-    let preview = preview.or(first_user_message).unwrap_or_default();
-    let source = serde_json::from_str(&source)
-        .or_else(|_| serde_json::from_value(serde_json::Value::String(source.clone())))
-        .unwrap_or(codex_protocol::protocol::SessionSource::Unknown);
-    let source = with_thread_spawn_agent_metadata(source, agent_nickname, agent_role);
-    let git_info = if git_sha.is_none() && git_branch.is_none() && git_origin_url.is_none() {
-        None
-    } else {
-        Some(ConversationGitInfo {
-            sha: git_sha,
-            branch: git_branch,
-            origin_url: git_origin_url,
-        })
-    };
-    ConversationSummary {
-        conversation_id,
-        path,
-        preview,
-        timestamp: Some(timestamp),
-        updated_at: Some(updated_at),
-        model_provider,
-        cwd,
-        cli_version,
-        source,
-        git_info,
-    }
-}
-
-#[cfg(test)]
-fn summary_from_thread_metadata(metadata: &ThreadMetadata) -> ConversationSummary {
-    summary_from_state_db_metadata(
-        metadata.id,
-        metadata.rollout_path.clone(),
-        metadata.first_user_message.clone(),
-        metadata.preview.clone(),
-        metadata
-            .created_at
-            .to_rfc3339_opts(SecondsFormat::Secs, true),
-        metadata
-            .updated_at
-            .to_rfc3339_opts(SecondsFormat::Secs, true),
-        metadata.model_provider.clone(),
-        metadata.cwd.clone(),
-        metadata.cli_version.clone(),
-        metadata.source.clone(),
-        metadata.thread_source.clone(),
-        metadata.agent_nickname.clone(),
-        metadata.agent_role.clone(),
-        metadata.git_sha.clone(),
-        metadata.git_branch.clone(),
-        metadata.git_origin_url.clone().map(String::from),
-    )
-}
-
 fn preview_from_rollout_items(items: &[RolloutItem]) -> String {
     items
         .iter()
@@ -6979,16 +7076,14 @@ fn preview_from_rollout_items(items: &[RolloutItem]) -> String {
         .unwrap_or_default()
 }
 
-fn build_thread_from_snapshot(
-    thread_id: ThreadId,
-    session_id: String,
-    multi_agent_version: Option<codex_protocol::protocol::MultiAgentVersion>,
+fn build_thread_from_loaded_snapshot(
+    loaded_thread: &CodexThread,
     config_snapshot: &ThreadConfigSnapshot,
-    path: Option<PathBuf>,
-) -> Thread {
+) -> Result<Thread, JSONRPCErrorError> {
     let now = time::OffsetDateTime::now_utc().unix_timestamp();
-    Thread {
-        id: thread_id.to_string(),
+    let metadata = loaded_thread.startup_metadata();
+    Ok(Thread {
+        id: metadata.thread_id.to_string(),
         environments: Some(
             config_snapshot
                 .environment_selections()
@@ -6997,7 +7092,7 @@ fn build_thread_from_snapshot(
                 .collect(),
         ),
         extra: None,
-        session_id,
+        session_id: metadata.session_id.to_string(),
         forked_from_id: None,
         attached_to_thread_id: None,
         parent_thread_id: config_snapshot.parent_thread_id.map(|id| id.to_string()),
@@ -7014,8 +7109,8 @@ fn build_thread_from_snapshot(
         updated_at: now,
         recency_at: Some(now),
         status: ThreadStatus::NotLoaded,
-        path,
-        cwd: config_snapshot.cwd().clone(),
+        path: loaded_thread.rollout_path(),
+        cwd: thread_cwd_for_api(config_snapshot.cwd())?,
         cli_version: env!("CARGO_PKG_VERSION").to_string(),
         originator: (!config_snapshot.originator.is_empty())
             .then(|| config_snapshot.originator.clone()),
@@ -7023,15 +7118,18 @@ fn build_thread_from_snapshot(
         agent_role: config_snapshot.session_source.get_agent_role(),
         source: config_snapshot.session_source.clone().into(),
         can_accept_direct_input: Some(can_accept_direct_input(
-            multi_agent_version,
+            loaded_thread.multi_agent_version(),
             &config_snapshot.session_source,
         )),
         thread_source: config_snapshot.thread_source.clone().map(Into::into),
         git_info: None,
         name: None,
         daybreak_enabled: None,
+        daybreak_program_propagation_enrolled: Some(
+            loaded_thread.daybreak_program_propagation_enrolled(),
+        ),
         turns: Vec::new(),
-    }
+    })
 }
 
 fn paginate_background_terminals(
@@ -7060,20 +7158,6 @@ fn paginate_background_terminals(
     let end = start.saturating_add(effective_limit).min(terminals.len());
     let next_cursor = (end < terminals.len()).then(|| terminals[end - 1].process_id.clone());
     Ok((terminals[start..end].to_vec(), next_cursor))
-}
-
-fn build_thread_from_loaded_snapshot(
-    thread_id: ThreadId,
-    config_snapshot: &ThreadConfigSnapshot,
-    loaded_thread: &CodexThread,
-) -> Thread {
-    build_thread_from_snapshot(
-        thread_id,
-        loaded_thread.startup_metadata().session_id.to_string(),
-        loaded_thread.multi_agent_version(),
-        config_snapshot,
-        loaded_thread.rollout_path(),
-    )
 }
 
 #[cfg(test)]

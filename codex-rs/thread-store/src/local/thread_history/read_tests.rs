@@ -644,6 +644,7 @@ async fn timeline_interleaves_items_and_restores_page_boundary_session_state() {
                 realtime_session_id: "voice-1".to_string(),
                 observed_at_ms: None,
                 content: RealtimeItemContent::RealtimeSessionClosed {
+                    final_frame_sequence: None,
                     outcome: RealtimeSessionOutcome::Ended,
                 },
             },
@@ -920,6 +921,7 @@ async fn timeline_page_state_excludes_realtime_events_after_fork_cutoff() {
                 realtime_session_id: "voice".to_string(),
                 observed_at_ms: None,
                 content: RealtimeItemContent::RealtimeSessionClosed {
+                    final_frame_sequence: None,
                     outcome: RealtimeSessionOutcome::Ended,
                 },
             },
@@ -1543,6 +1545,11 @@ async fn lineage_reads_page_across_parent_and_child_segments() {
     );
     assert!(second_backward_updated_page.next_cursor.is_none());
 
+    // An older writer omitted the item type when it saved this inherited answer.
+    sqlx::query("UPDATE thread_items SET item_type = '' WHERE item_id = 'root-agent'")
+        .execute(db)
+        .await
+        .expect("set legacy item type");
     let first_occurrences = store
         .search_thread_occurrences(SearchThreadOccurrencesParams {
             thread_id: child_id,

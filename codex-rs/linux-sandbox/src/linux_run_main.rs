@@ -8,6 +8,7 @@ use std::io::Read;
 use std::os::fd::AsRawFd;
 use std::os::fd::FromRawFd;
 use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 use std::path::PathBuf;
 use std::sync::OnceLock;
@@ -38,7 +39,7 @@ use codex_protocol::protocol::FileSystemSandboxEntry;
 use codex_protocol::protocol::FileSystemSandboxPolicy;
 use codex_protocol::protocol::FileSystemSpecialPath;
 use codex_protocol::protocol::NetworkSandboxPolicy;
-use codex_sandboxing::landlock::CODEX_LINUX_SANDBOX_ARG0;
+use codex_sandboxing::linux::CODEX_LINUX_SANDBOX_ARG0;
 
 static BWRAP_CHILD_PID: AtomicI32 = AtomicI32::new(0);
 static PENDING_FORWARDED_SIGNAL: AtomicI32 = AtomicI32::new(0);
@@ -74,6 +75,10 @@ pub struct LinuxSandboxCommand {
     #[arg(long = "command-cwd", hide = true)]
     pub command_cwd: Option<PathBuf>,
 
+    /// Device and inode of the cwd used to bind a relative TMPDIR.
+    #[arg(long, hide = true, requires = "command_cwd")]
+    pub expected_cwd_identity: Option<String>,
+
     /// Canonical runtime permissions for the command.
     #[arg(
         long = "permission-profile",
@@ -82,9 +87,7 @@ pub struct LinuxSandboxCommand {
     )]
     pub permission_profile: Option<PermissionProfile>,
 
-    /// Opt-in: use the legacy Landlock Linux sandbox fallback.
-    ///
-    /// When not set, the helper uses the default bubblewrap pipeline.
+    /// Request legacy Landlock mode. Bubblewrap is the default.
     #[arg(long = "use-legacy-landlock", hide = true, default_value_t = false)]
     pub use_legacy_landlock: bool,
 
@@ -149,6 +152,7 @@ pub fn run_main() -> ! {
     let LinuxSandboxCommand {
         sandbox_policy_cwd,
         command_cwd,
+        expected_cwd_identity,
         permission_profile,
         use_legacy_landlock,
         apply_seccomp_then_exec,
@@ -161,16 +165,29 @@ pub fn run_main() -> ! {
         inherit_pid_namespace,
         command,
     } = LinuxSandboxCommand::parse();
+    // Check the directory we actually entered, both on helper startup and
+    // after bubblewrap switches mounts. A rename can keep the inode but
+    // change where ".." leads, while a replacement can keep the same name.
+    if let Some(expected) = &expected_cwd_identity {
+        let actual =
+            fs::metadata(".").unwrap_or_else(|err| exit_with_bwrap_build_error(err.into()));
+        let path =
+            std::env::current_dir().unwrap_or_else(|err| exit_with_bwrap_build_error(err.into()));
+        if Some(path.as_path()) != command_cwd.as_deref()
+            || *expected != format!("{}:{}", actual.dev(), actual.ino())
+        {
+            eprintln!("working directory changed after resolving relative TMPDIR");
+            std::process::exit(1);
+        }
+    }
     let allow_network_for_proxy = managed_network.is_some();
     let routing = if transparent_tcp {
         ProxyRouting::TransparentTcp
     } else {
         ProxyRouting::Explicit
     };
-    if transparent_tcp
-        && (!allow_network_for_proxy || use_legacy_landlock || inherit_pid_namespace || no_proc)
-    {
-        panic!("transparent TCP requires managed networking and private bubblewrap namespaces");
+    if transparent_tcp && (!allow_network_for_proxy || use_legacy_landlock || no_proc) {
+        panic!("transparent TCP requires managed networking, bubblewrap, and procfs");
     }
     if transparent_tcp_fd.is_empty() == (transparent_tcp && apply_seccomp_then_exec) {
         panic!("invalid transparent TCP namespace handoff");
@@ -203,14 +220,20 @@ pub fn run_main() -> ! {
             panic!("Linux sandbox retained effective or permitted capabilities");
         }
 
-        let socks_bridge = if allow_network_for_proxy {
+        let (socks_bridge, proxy_routing) = if let Some(context) = &managed_network {
             let spec = proxy_route_spec
                 .as_deref()
                 .unwrap_or_else(|| panic!("managed proxy mode requires --proxy-route-spec"));
-            activate_proxy_routes_in_netns(spec)
-                .unwrap_or_else(|err| panic!("error activating Linux proxy routing bridge: {err}"))
+            let socks_bridge = activate_proxy_routes_in_netns(spec, context)
+                .unwrap_or_else(|err| panic!("error activating Linux proxy routing bridge: {err}"));
+            // An older controller can require managed networking without supplying any grants.
+            // Keep that context so seccomp denies network access even under a full-access profile.
+            let use_proxy_seccomp = context.allow_local_binding
+                || !context.loopback_ports.is_empty()
+                || context.dangerously_allow_all_unix_sockets;
+            (socks_bridge, use_proxy_seccomp.then_some(routing))
         } else {
-            None
+            (None, None)
         };
         if let Err(e) = apply_sandbox_policies_to_current_thread(
             &file_system_sandbox_policy,
@@ -218,7 +241,7 @@ pub fn run_main() -> ! {
             &sandbox_policy_cwd,
             /*apply_landlock_fs*/ false,
             managed_network.as_ref(),
-            allow_network_for_proxy.then_some(routing),
+            proxy_routing,
         ) {
             panic!("error applying Linux sandbox restrictions: {e:?}");
         }
@@ -229,6 +252,12 @@ pub fn run_main() -> ! {
             Relay::prepare(transparent_tcp_fd, socks_bridge)
                 .unwrap_or_else(|err| panic!("failed to prepare transparent TCP: {err}"))
         });
+        if transparent_tcp && inherit_pid_namespace {
+            // The relay's open descriptors must be private even when its PID is visible.
+            codex_process_hardening::disable_process_dumping()
+                .unwrap_or_else(|err| panic!("failed to protect transparent TCP processes: {err}"));
+        }
+        let supervisor_pid = unsafe { libc::getpid() };
         let signal_mask = ForwardedSignalMask::block();
         let command_pid = unsafe { libc::fork() };
         if command_pid < 0 {
@@ -237,6 +266,9 @@ pub fn run_main() -> ! {
         }
 
         if command_pid == 0 {
+            if transparent_tcp && inherit_pid_namespace {
+                kill_on_parent_death(supervisor_pid);
+            }
             if let Some((relay, mut reader)) = transport {
                 drop(relay);
                 reader
@@ -248,6 +280,52 @@ pub fn run_main() -> ! {
             exec_or_panic(command);
         }
 
+        if inherit_pid_namespace && let Some((relay, reader)) = transport {
+            drop(reader);
+            // Bubblewrap starts a new session. Give the workload its own group
+            // within it so relay failure can kill the group while we stay alive
+            // to reap the command. The child is still waiting for relay readiness.
+            if unsafe { libc::setpgid(command_pid, command_pid) } < 0 {
+                let err = std::io::Error::last_os_error();
+                panic!("failed to set transparent TCP workload process group: {err}");
+            }
+            let signal_forwarders = install_bwrap_signal_forwarders(command_pid);
+            let relay_pid = unsafe { libc::fork() };
+            if relay_pid < 0 {
+                let err = std::io::Error::last_os_error();
+                panic!("failed to fork transparent TCP relay: {err}");
+            }
+            if relay_pid == 0 {
+                reset_forwarded_signal_handlers_to_default();
+                kill_on_parent_death(supervisor_pid);
+                signal_mask.restore();
+                relay
+                    .serve()
+                    .unwrap_or_else(|err| panic!("failed to start transparent TCP relay: {err}"));
+                loop {
+                    std::thread::park();
+                }
+            }
+            // The supervisor must release its copies of the TUN and readiness
+            // writer so early relay failure also closes the startup pipe.
+            drop(relay);
+            signal_mask.restore();
+            let (pid, status) = wait_for_child(/*pid*/ -1);
+            let exit_signal_mask = ForwardedSignalMask::block();
+            if pid == relay_pid {
+                eprintln!("transparent TCP relay exited before the command");
+                send_signal_to_bwrap_child(command_pid, libc::SIGKILL);
+                wait_for_child(command_pid);
+            } else {
+                debug_assert_eq!(pid, command_pid);
+                unsafe { libc::kill(relay_pid, libc::SIGKILL) };
+                wait_for_child(relay_pid);
+            }
+            signal_forwarders.restore();
+            exit_signal_mask.restore();
+            exit_with_wait_status(status);
+        }
+
         let signal_forwarders = install_bwrap_signal_forwarders(command_pid);
         if let Some((relay, reader)) = transport {
             drop(reader);
@@ -257,21 +335,12 @@ pub fn run_main() -> ! {
         }
         signal_mask.restore();
         loop {
-            let mut status = 0;
-            let reaped_pid = unsafe { libc::waitpid(-1, &mut status, 0) };
+            let (reaped_pid, status) = wait_for_child(/*pid*/ -1);
             if reaped_pid == command_pid {
                 let exit_signal_mask = ForwardedSignalMask::block();
                 signal_forwarders.restore();
                 exit_signal_mask.restore();
                 exit_with_wait_status(status);
-            }
-            if reaped_pid >= 0 {
-                continue;
-            }
-
-            let err = std::io::Error::last_os_error();
-            if err.raw_os_error() != Some(libc::EINTR) {
-                panic!("failed to reap sandboxed child: {err}");
             }
         }
     }
@@ -294,18 +363,15 @@ pub fn run_main() -> ! {
         // Outer stage: bubblewrap first, then re-enter this binary in the
         // sandboxed environment to apply seccomp. This path never falls back
         // to legacy Landlock on failure.
-        let (proxy_route_spec, proxy_bridges) = if let Some(context) = managed_network.as_ref() {
-            // Older explicit-proxy callers may omit ports. The new transparent
-            // switch always requires the executor's trusted ingress port list.
-            let ports = (transparent_tcp || !context.loopback_ports.is_empty())
-                .then_some(context.loopback_ports.as_slice());
-            let (proxy_route_spec, bridges) = prepare_host_proxy_route_spec(ports, routing)
+        let (proxy_route_spec, proxy_bridges) = if let Some(context) = &managed_network {
+            let (proxy_route_spec, bridges) = prepare_host_proxy_route_spec(context, routing)
                 .unwrap_or_else(|err| panic!("failed to prepare host proxy routing bridge: {err}"));
             (Some(proxy_route_spec), bridges)
         } else {
             (None, Vec::new())
         };
         let options = BwrapOptions {
+            require_command_cwd: expected_cwd_identity.is_some(),
             mount_proc: !no_proc && !inherit_pid_namespace,
             inherit_pid_namespace,
             network_mode: if transparent_tcp {
@@ -335,7 +401,7 @@ pub fn run_main() -> ! {
             crate::wslg::ensure_supported_path(&executable)
                 .unwrap_or_else(|err| exit_with_bwrap_build_error(err));
         }
-        let inner = build_inner_seccomp_command(InnerSeccompCommandArgs {
+        let mut inner = build_inner_seccomp_command(InnerSeccompCommandArgs {
             sandbox_policy_cwd: &sandbox_policy_cwd,
             command_cwd: command_cwd.as_deref(),
             permission_profile: &permission_profile,
@@ -343,6 +409,12 @@ pub fn run_main() -> ! {
             proxy_route_spec,
             command,
         });
+        if let Some(expected) = expected_cwd_identity {
+            inner.insert(1, format!("--expected-cwd-identity={expected}"));
+        }
+        if transparent_tcp && inherit_pid_namespace {
+            inner.insert(1, "--inherit-pid-namespace".to_string());
+        }
         run_bwrap_with_proc_fallback(
             caller_pid,
             &sandbox_policy_cwd,
@@ -454,8 +526,9 @@ fn run_bwrap_with_proc_fallback(
         transparent_tcp,
     );
 
-    // Transparent TCP must mount procfs for the private PID namespace. Let the
-    // real bwrap launch fail if it cannot, since a root bind can expose host procfs.
+    // Transparent TCP with PID isolation requires a fresh procfs. With PID
+    // inheritance it uses the policy's existing procfs view. Relay readiness
+    // verifies that socket identities are visible before the command starts.
     if !transparent_tcp
         && options.mount_proc
         && !preflight_proc_mount_support(options)
@@ -474,9 +547,13 @@ fn run_bwrap_with_proc_fallback(
         options,
     )
     .unwrap_or_else(|err| exit_with_bwrap_build_error(err));
-    if !proxy_bridges.is_empty() && bwrap_args.synthetic_mount_targets.is_empty() {
-        // This launcher would otherwise exec bubblewrap directly. Preserve
-        // --die-with-parent now that it stays alive to serve the proxy.
+    if matches!(
+        options.network_mode,
+        BwrapNetworkMode::ProxyOnly | BwrapNetworkMode::PreparedProxy
+    ) && bwrap_args.synthetic_mount_targets.is_empty()
+    {
+        // The caller can exit during the procfs probe, even when no ports were
+        // granted and there are no bridges to supervise.
         kill_on_parent_death(caller_pid);
     }
     // Host bridge threads must stay in the host network namespace. Only the
@@ -599,6 +676,7 @@ fn build_preflight_bwrap_argv(options: BwrapOptions) -> CodexResult<crate::bwrap
         Path::new("/"),
         BwrapOptions {
             mount_proc: true,
+            require_command_cwd: false,
             // The alias check must see the same WSL masks as the main sandbox.
             ..options
         },
@@ -685,7 +763,7 @@ fn supervise_child(
 ) -> ! {
     let signal_forwarders = install_bwrap_signal_forwarders(pid);
     setup_signal_mask.restore();
-    let status = wait_for_bwrap_child(pid);
+    let (_, status) = wait_for_child(pid);
     let cleanup_signal_mask = ForwardedSignalMask::block();
     BWRAP_CHILD_PID.store(0, Ordering::SeqCst);
     cleanup();
@@ -816,18 +894,18 @@ fn reset_forwarded_signal_handlers_to_default() {
     }
 }
 
-fn wait_for_bwrap_child(pid: libc::pid_t) -> libc::c_int {
+fn wait_for_child(pid: libc::pid_t) -> (libc::pid_t, libc::c_int) {
     loop {
         let mut status: libc::c_int = 0;
         let wait_res = unsafe { libc::waitpid(pid, &mut status as *mut libc::c_int, 0) };
         if wait_res >= 0 {
-            return status;
+            return (wait_res, status);
         }
         let err = std::io::Error::last_os_error();
         if err.raw_os_error() == Some(libc::EINTR) {
             continue;
         }
-        panic!("waitpid failed for bubblewrap child: {err}");
+        panic!("waitpid failed for child {pid}: {err}");
     }
 }
 
@@ -1190,7 +1268,7 @@ fn run_bwrap_in_child_capture_stderr(bwrap_args: crate::bwrap::BwrapArgs) -> Str
         panic!("failed to read bubblewrap stderr: {err}");
     }
 
-    let status = wait_for_bwrap_child(pid);
+    let (_, status) = wait_for_child(pid);
     let cleanup_signal_mask = ForwardedSignalMask::block();
     BWRAP_CHILD_PID.store(0, Ordering::SeqCst);
     cleanup_synthetic_mount_targets(&synthetic_mount_registrations);

@@ -53,6 +53,7 @@ use codex_protocol::user_input::UserInput;
 use codex_thread_store::ForkBoundary;
 use codex_thread_store::LoadThreadHistoryParams;
 use codex_thread_store::PrepareForkParams;
+use core_test_support::AnswerPrompt;
 use core_test_support::responses::ev_assistant_message;
 use core_test_support::responses::ev_completed;
 use core_test_support::responses::ev_function_call;
@@ -126,7 +127,7 @@ async fn wait_for_thread_idle(thread: &CodexThread) {
 }
 
 async fn record_answer(
-    thread: &CodexThread,
+    thread: &Arc<CodexThread>,
     server: &MockServer,
     call_id: &str,
     answer: &str,
@@ -166,9 +167,9 @@ async fn record_answer(
     })
     .await;
     thread
-        .submit(Op::UserInputAnswer {
-            id: request.turn_id.clone(),
-            response: RequestUserInputResponse {
+        .answer_question(
+            &request,
+            RequestUserInputResponse {
                 answers: HashMap::from([(
                     "publish".to_owned(),
                     RequestUserInputAnswer {
@@ -176,7 +177,7 @@ async fn record_answer(
                     },
                 )]),
             },
-        })
+        )
         .await?;
     wait_for_event(thread, |event| matches!(event, EventMsg::TurnComplete(_))).await;
     let retained = VerifiedAnswer {
@@ -519,9 +520,9 @@ async fn retained_instructions_keep_identity_across_compaction_and_resume(
                 .await?;
         }
         test.codex
-            .submit(Op::UserInputAnswer {
-                id: request.turn_id.clone(),
-                response: RequestUserInputResponse {
+            .answer_question(
+                &request,
+                RequestUserInputResponse {
                     answers: HashMap::from([(
                         "publish".to_owned(),
                         RequestUserInputAnswer {
@@ -529,7 +530,7 @@ async fn retained_instructions_keep_identity_across_compaction_and_resume(
                         },
                     )]),
                 },
-            })
+            )
             .await?;
         answers.push(VerifiedAnswer {
             turn_id: request.turn_id,
@@ -984,6 +985,7 @@ async fn standalone_fork_retains_inherited_user_instructions(
             .fork_prepared_thread(
                 codex_core::StartThreadOptions::new(test.config.clone()),
                 prepared,
+                codex_thread_store::InheritedHistoryVisibility::Full,
             )
             .await?
     } else {
@@ -1000,7 +1002,13 @@ async fn standalone_fork_retains_inherited_user_instructions(
             )
             .await?
     };
-    assert!(fork.thread.guardian_root_snapshot().await.is_none());
+    assert!(
+        fork.thread
+            .guardian_root_snapshot()
+            .await
+            .expect("read root snapshot")
+            .is_none()
+    );
     let history = fork.thread.conversation_history_snapshot().await;
     let retained = history.retained_context().context("root context")?;
     let answers = codex_guardian_context::render_verified_answers(retained);
@@ -1200,7 +1208,11 @@ async fn forked_parent_instructions_do_not_become_local_authorization(
         Some((0, true)),
         "inherited conversation must not populate child-local authorization",
     );
-    let root_snapshot = child.guardian_root_snapshot().await.context("live root")?;
+    let root_snapshot = child
+        .guardian_root_snapshot()
+        .await
+        .expect("read root snapshot")
+        .context("live root")?;
     assert!(
         root_snapshot
             .messages
@@ -1219,6 +1231,7 @@ async fn forked_parent_instructions_do_not_become_local_authorization(
     let snapshot = child
         .guardian_root_snapshot()
         .await
+        .expect("read root snapshot")
         .context("root after goal")?;
     assert!(snapshot.messages.iter().any(|message| {
         matches!(message, codex_core::GuardianRootMessage::User(text) if text.contains(goal))

@@ -2,6 +2,7 @@
 
 use super::*;
 use crate::app_event::AppEvent;
+use crate::branch_summary::PullRequestLookup;
 use crate::chatwidget::rate_limits::RATE_LIMIT_SWITCH_PROMPT_VIEW_ID;
 
 impl ChatWidget {
@@ -43,13 +44,34 @@ impl ChatWidget {
                 ))
     }
 
+    pub(super) fn model_requires_daybreak(&self, model: &str) -> bool {
+        self.daybreak_account_eligible() && self.catalog_requires_daybreak(model)
+    }
+
+    pub(crate) fn catalog_requires_daybreak(&self, model: &str) -> bool {
+        self.model_catalog
+            .models()
+            .iter()
+            .find(|entry| entry.model == model)
+            .and_then(|entry| entry.available_access_programs.as_ref())
+            .is_some_and(|programs| programs.standard().is_none() && programs.daybreak().is_some())
+    }
+
+    pub(crate) fn daybreak_enabled_for_model(&self, model: &str) -> bool {
+        !self.side_conversation_active()
+            && (self.daybreak_enabled || self.model_requires_daybreak(model))
+    }
+
     pub(super) fn daybreak_command_description(&self) -> Option<&'static str> {
-        if self.daybreak_enabled {
+        let (model, _) = self.selected_model_and_effort();
+        if self.model_requires_daybreak(&model) {
+            Some("Daybreak is required for this model")
+        } else if self.daybreak_enabled {
             Some("Disable broader access for cybersecurity work")
         } else if !self.daybreak_account_eligible() {
             None
         } else {
-            match crate::daybreak::availability(&self.model_catalog.models) {
+            match crate::daybreak::availability(self.model_catalog.models()) {
                 Some(true) => Some("Enable broader access for cybersecurity work"),
                 Some(false) => Some("Learn about broader access for cybersecurity work"),
                 None => Some("Manage broader access for cybersecurity work"),
@@ -120,6 +142,7 @@ impl ChatWidget {
 
     #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
     pub(crate) fn set_feature_enabled(&mut self, feature: Feature, enabled: bool) -> bool {
+        let was_enabled = self.config.features.enabled(feature);
         if let Err(err) = self.config.features.set_enabled(feature, enabled) {
             tracing::warn!(
                 error = %err,
@@ -138,6 +161,9 @@ impl ChatWidget {
         if matches!(feature, Feature::FastMode | Feature::UltrafastMode) {
             self.refresh_effective_service_tier();
             self.refresh_model_dependent_surfaces();
+        }
+        if feature == Feature::Pets && was_enabled != enabled {
+            self.sync_pets_enabled();
         }
         if feature == Feature::Plugins {
             self.sync_plugins_command_enabled();
@@ -277,14 +303,8 @@ impl ChatWidget {
         self.rate_limit_switch_prompt = RateLimitSwitchPromptState::Idle;
         self.bottom_pane
             .dismiss_view_by_id(RATE_LIMIT_SWITCH_PROMPT_VIEW_ID);
-        let had_refreshing_status_outputs = !self.refreshing_status_outputs.is_empty();
-        let now = Local::now();
-        for (_, handle) in self.refreshing_status_outputs.drain(..) {
-            handle.finish_rate_limit_refresh(&[], now);
-        }
-        if had_refreshing_status_outputs {
-            self.request_redraw();
-        }
+        self.dismiss_status_view();
+        self.pending_status_quota.clear();
         self.status_line_workspace_headline = None;
         self.status_line_workspace_headline_pending_request_id = None;
         self.status_line_workspace_headline_last_requested_at = None;
@@ -295,7 +315,10 @@ impl ChatWidget {
         self.quota_plan = None;
         self.plan_type = plan_type;
         self.has_chatgpt_account = has_chatgpt_account;
-        if api_key_changed {
+        if api_key_changed
+            || (self.model_catalog.models().is_empty()
+                && self.thread_params_mode != crate::ThreadParamsMode::Cloud)
+        {
             self.refresh_account_scoped_models();
         }
         self.set_daybreak_enabled(self.daybreak_enabled);
@@ -353,7 +376,7 @@ impl ChatWidget {
 
     pub(crate) fn should_disable_daybreak(&self, model: &str) -> bool {
         self.daybreak_enabled
-            && self.model_catalog.models.iter().any(|entry| {
+            && self.model_catalog.models().iter().any(|entry| {
                 entry.model == model
                     && crate::daybreak::availability(std::slice::from_ref(entry)) == Some(false)
             })
@@ -436,18 +459,7 @@ impl ChatWidget {
         &mut self,
         notification: ThreadSettingsUpdatedNotification,
     ) {
-        let Ok(thread_id) = ThreadId::from_string(&notification.thread_id) else {
-            tracing::warn!(
-                thread_id = notification.thread_id,
-                "ignoring app-server ThreadSettingsUpdated with invalid thread_id"
-            );
-            return;
-        };
-        if self.thread_id != Some(thread_id) {
-            return;
-        }
-
-        self.apply_thread_settings(notification.thread_settings);
+        self.apply_thread_settings(notification, /*replay_kind*/ None);
     }
 
     #[cfg(test)]
@@ -508,6 +520,8 @@ impl ChatWidget {
         self.bottom_pane
             .stop_ineligible_sparkle(effective.model(), &self.local_settings.tui);
         self.session_header.set_model(effective.model());
+        self.bottom_pane
+            .set_daybreak_command_description(self.daybreak_command_description());
         // Keep composer paste affordances aligned with the currently effective model.
         self.sync_image_paste_enabled();
         self.sync_service_tier_commands();
@@ -532,17 +546,72 @@ impl ChatWidget {
         self.refresh_open_model_picker();
     }
 
-    fn apply_thread_settings(&mut self, mut settings: ThreadSettings) {
-        self.invalidate_permission_discovery();
-        let cwd_changed = self.config.cwd != settings.cwd;
-        if let Some(environments) = &settings.environments {
-            self.primary_environment_cwd =
-                crate::session_state::primary_environment_cwd(environments);
+    pub(super) fn apply_thread_settings(
+        &mut self,
+        notification: ThreadSettingsUpdatedNotification,
+        replay_kind: Option<ReplayKind>,
+    ) {
+        let Ok(thread_id) = ThreadId::from_string(&notification.thread_id) else {
+            tracing::warn!(
+                thread_id = notification.thread_id,
+                "ignoring app-server ThreadSettingsUpdated with invalid thread_id"
+            );
+            return;
+        };
+        if self.thread_id != Some(thread_id) {
+            return;
         }
-        self.apply_thread_settings_cwd(settings.cwd.clone());
-        self.config.model_provider_id = settings.model_provider.clone();
+
+        let mut settings = notification.thread_settings;
+        self.invalidate_permission_discovery();
+        let Ok(cwd) = crate::app_server_session::decode_thread_cwd(
+            &settings.cwd,
+            self.app_server_path_convention,
+        ) else {
+            tracing::warn!("Invalid cwd in thread settings");
+            return;
+        };
+        let permission_profile = match settings.sandbox_policy.permission_profile_for_cwd(&cwd) {
+            Ok(profile) => profile,
+            Err(err) => {
+                tracing::warn!(%err, "Invalid sandbox policy in thread settings");
+                return;
+            }
+        };
+        if let Some(environments) = &settings.environments {
+            self.default_environment_cwd =
+                crate::session_state::default_environment_cwd(environments);
+        }
+        // Transcript replay follows restoration of the latest cached session.
+        if replay_kind.is_none() {
+            self.confirmed_permissions =
+                Some(crate::session_state::ConfirmedPermissions::from_update(
+                    &settings,
+                    &permission_profile,
+                    &cwd,
+                    self.confirmed_permissions.as_deref(),
+                ));
+        }
+        let cwd_changed = self.current_cwd != cwd;
+        self.status_line_project_root_name_cache = None;
+        if let Ok(local) = cwd.to_abs_path()
+            && local != self.config.cwd
+        {
+            self.config.cwd = local;
+            self.permission_discovery = None;
+        }
+        crate::session_state::retarget_workspace_root(
+            &mut self.current_workspace_roots,
+            &self.current_cwd,
+            &cwd,
+        );
+        crate::session_state::sync_local_workspace_roots(
+            &mut self.config,
+            &self.current_workspace_roots,
+        );
+        self.current_cwd = cwd;
+        self.set_model_provider(&settings.model_provider);
         self.set_daybreak_enabled(self.daybreak_enabled);
-        self.set_service_tier(settings.service_tier.clone());
         if let Err(err) = self
             .config
             .permissions
@@ -553,16 +622,21 @@ impl ChatWidget {
             self.config.permissions.approval_policy =
                 Constrained::allow_only(settings.approval_policy.to_core());
         }
-        self.set_approvals_reviewer(settings.approvals_reviewer.to_core());
 
-        let permission_profile = PermissionProfile::from_legacy_sandbox_policy_for_cwd(
-            &settings.sandbox_policy.to_core(),
-            settings.cwd.as_path(),
-        );
         let permission_snapshot = PermissionProfileSnapshot::from_session_snapshot(
-            permission_profile,
+            crate::session_state::display_profile_for_roots(
+                permission_profile,
+                &self.current_workspace_roots,
+            ),
             settings.active_permission_profile.take().map(Into::into),
         );
+        // Reselecting an edited profile can change permissions without changing its ID.
+        if let Some((_, _, PullRequestLookup::Profile(_))) = &self.status_line_git_summary_context
+            && self.config.permissions.permission_profile()
+                != permission_snapshot.permission_profile()
+        {
+            self.status_line_git_summary_context = None;
+        }
         if let Err(err) = self
             .config
             .permissions
@@ -581,12 +655,22 @@ impl ChatWidget {
             }
         }
 
+        self.thread_settings_confirmed = true;
+        // These setters refresh the footer. Install the new workspace and its
+        // permissions together before they can start any background commands.
+        self.set_service_tier(settings.service_tier.clone());
+        self.set_approvals_reviewer(settings.approvals_reviewer.to_core());
         if self.current_model() != settings.model {
             self.queue_unavailable_daybreak_disable(&settings.model);
         }
         settings.collaboration_mode.settings.model = settings.model;
+        // A thread switch replays earlier effort changes after restoring the session.
+        // Establish each replayed tier before refreshing the composer so only live changes animate.
+        if replay_kind.is_some() {
+            self.bottom_pane
+                .set_active_reasoning_effort_baseline(settings.effort.as_ref());
+        }
         settings.collaboration_mode.settings.reasoning_effort = settings.effort;
-        self.thread_settings_confirmed = true;
         self.set_effective_collaboration_mode(settings.collaboration_mode);
         self.refresh_effective_service_tier();
         self.refresh_status_surfaces();
@@ -607,30 +691,6 @@ impl ChatWidget {
         }
         self.refresh_plugin_mentions();
         self.request_redraw();
-    }
-
-    fn apply_thread_settings_cwd(&mut self, cwd: AbsolutePathBuf) {
-        let previous_cwd = std::mem::replace(&mut self.config.cwd, cwd.clone());
-        if previous_cwd != cwd {
-            self.permission_discovery = None;
-        }
-        self.current_cwd = Some(cwd.to_path_buf());
-        self.status_line_project_root_name_cache = None;
-
-        if !self.config.workspace_roots.contains(&previous_cwd) {
-            return;
-        }
-
-        let previous_roots = std::mem::take(&mut self.config.workspace_roots);
-        self.config.workspace_roots.push(cwd);
-        for root in previous_roots {
-            if root != previous_cwd && !self.config.workspace_roots.contains(&root) {
-                self.config.workspace_roots.push(root);
-            }
-        }
-        self.config
-            .permissions
-            .set_workspace_roots(self.config.workspace_roots.clone());
     }
 
     pub(crate) fn set_effective_collaboration_mode(&mut self, mode: CollaborationMode) {
@@ -654,7 +714,10 @@ impl ChatWidget {
     }
 
     pub(crate) fn model_display_name(&self) -> &str {
-        let model = self.current_model();
+        self.model_display_name_for(self.current_model())
+    }
+
+    pub(super) fn model_display_name_for<'a>(&'a self, model: &'a str) -> &'a str {
         if model.is_empty() {
             DEFAULT_MODEL_DISPLAY_NAME
         } else {

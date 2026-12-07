@@ -14,7 +14,6 @@ use crossterm::event::KeyCode;
 use crossterm::event::KeyEvent;
 use crossterm::event::KeyEventKind;
 use crossterm::event::KeyModifiers;
-use ratatui::layout::Size;
 use std::future::Future;
 use std::ops::ControlFlow;
 use tokio_stream::Stream;
@@ -48,8 +47,12 @@ fn handle_cloud_switch_event(
     };
     // Clipboard text is delivered on Draw after ordinary input invalidation and target checks.
     app.invalidate_right_click_paste(&event);
+    app.thread_views
+        .current_mut()
+        .chat_widget
+        .finish_image_paste(&event, app.overlay.is_none());
     if matches!(event, tui::TuiEvent::FocusLost | tui::TuiEvent::Resume) {
-        for pane in app.sidebars.values_mut() {
+        for pane in app.threads.sidebars.values_mut() {
             pane.cancel_hidden_document_primary(/*visible*/ false);
         }
     }
@@ -67,7 +70,8 @@ fn handle_cloud_switch_event(
         }
     }
     match event {
-        tui::TuiEvent::Key(mut key) => {
+        tui::TuiEvent::Key(key) => {
+            let mut key = app.resolve_key_layout(tui, key);
             if key.kind == KeyEventKind::Press
                 && crate::key_hint::ctrl(KeyCode::Char('c')).is_press(key)
             {
@@ -97,7 +101,7 @@ fn handle_cloud_switch_event(
                     let action = app
                         .chat_widget
                         .handle_restricted_key(key, RestrictedInputMode::DraftHandoff);
-                    app.handle_clipboard_key_action(tui, action);
+                    app.handle_widget_key_action(tui, action);
                 }
             }
             show_cloud_switch_hint(app, progress);
@@ -120,7 +124,7 @@ fn handle_cloud_switch_event(
                 return ControlFlow::Continue(());
             }
             app.chat_widget.pre_draw_tick();
-            draw_cloud_switch(app, tui, screen_size);
+            draw_cloud_switch(app, tui);
         }
         tui::TuiEvent::FocusLost => {
             app.cancel_pending_key_chord();
@@ -147,8 +151,13 @@ fn clear_cloud_switch_hint(app: &mut App) {
     app.chat_widget.set_footer_hint_override(/*items*/ None);
 }
 
-fn draw_cloud_switch(app: &mut App, tui: &mut tui::Tui, screen_size: Size) {
-    if let Err(error) = app.render_chat_widget_frame(tui, screen_size) {
+fn draw_cloud_switch(app: &mut App, tui: &mut tui::Tui) {
+    let result = (|| {
+        let screen_size = tui.prepare_draw_size()?;
+        app.handle_draw_pre_render(tui, screen_size)?;
+        app.render_chat_widget_frame(tui, screen_size)
+    })();
+    if let Err(error) = result {
         tracing::warn!(%error, "failed to render during cloud switch");
     }
 }
@@ -161,7 +170,7 @@ pub(super) async fn finish_failed_cloud_switch(
 ) -> ControlFlow<()> {
     let progress = CloudSwitchProgress::Failed;
     show_cloud_switch_hint(app, progress);
-    draw_cloud_switch(app, tui, tui.terminal.last_known_screen_size);
+    draw_cloud_switch(app, tui);
     drain_cloud_switch_events(app, tui, &mut events, progress).await
 }
 
@@ -171,12 +180,15 @@ async fn drain_cloud_switch_events(
     events: &mut (impl Stream<Item = tui::TuiEvent> + Unpin),
     progress: CloudSwitchProgress,
 ) -> ControlFlow<()> {
-    // The current draft owns paste keys and any clipboard text until adoption.
+    // Settle clipboard jobs that belong to the draft being carried into the next view.
     let settle_clipboard = matches!(
         progress,
         CloudSwitchProgress::Connecting(ClipboardHandoff::SettleBeforeNextView)
     );
-    if settle_clipboard && app.pending_right_click_paste.is_some() {
+    if settle_clipboard
+        && (app.pending_right_click_paste.is_some()
+            || app.chat_widget.handoff_image_deadline().is_some())
+    {
         tui.frame_requester().schedule_frame();
     }
     loop {
@@ -184,6 +196,7 @@ async fn drain_cloud_switch_events(
             app.pending_right_click_paste
                 .as_ref()
                 .and_then(|pending| tui.clipboard.text_read_deadline(&pending.request))
+                .max(app.chat_widget.handoff_image_deadline())
         } else {
             None
         };
@@ -220,8 +233,9 @@ pub(crate) async fn wait_for_cloud_switch<T, E>(
     let progress = CloudSwitchProgress::Connecting(clipboard_handoff);
     app.cancel_pending_key_chord();
     show_cloud_switch_hint(app, progress);
-    draw_cloud_switch(app, tui, tui.terminal.last_known_screen_size);
-    if app.pending_right_click_paste.is_some() {
+    draw_cloud_switch(app, tui);
+    if app.pending_right_click_paste.is_some() || app.chat_widget.handoff_image_deadline().is_some()
+    {
         // A completion frame can arrive between Cloud preparation phases.
         tui.frame_requester().schedule_frame();
     }

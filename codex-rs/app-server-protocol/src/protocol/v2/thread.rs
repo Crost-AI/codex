@@ -19,6 +19,7 @@ use super::TurnStatus;
 use super::UserInput;
 use super::shared::v2_enum_from_core;
 use crate::JsonSchema;
+use crate::RequestId;
 use crate::TS;
 use codex_experimental_api_macros::ExperimentalApi;
 pub use codex_protocol::capabilities::CapabilityRootLocation;
@@ -36,7 +37,6 @@ use codex_protocol::openai_models::ReasoningEffort;
 use codex_protocol::protocol::ThreadGoalStatus as CoreThreadGoalStatus;
 use codex_protocol::protocol::TokenUsage as CoreTokenUsage;
 use codex_protocol::protocol::TokenUsageInfo as CoreTokenUsageInfo;
-use codex_utils_absolute_path::AbsolutePathBuf;
 use codex_utils_path_uri::LegacyAppPathString;
 use codex_utils_path_uri::PathUri;
 use serde::Deserialize;
@@ -62,6 +62,10 @@ pub enum ThreadStartSource {
 #[serde(rename_all = "camelCase")]
 #[ts(export_to = "v2/")]
 pub struct ThreadStartParams {
+    /// Select MCP with true or native web search with false. Omit to use existing routing.
+    #[experimental("thread/start.useSearchMcp")]
+    #[ts(optional = nullable)]
+    pub use_search_mcp: Option<bool>,
     #[ts(optional = nullable)]
     pub model: Option<String>,
     #[ts(optional = nullable)]
@@ -84,7 +88,9 @@ pub struct ThreadStartParams {
     /// Replace the thread's runtime workspace roots. Paths must be absolute.
     #[experimental("thread/start.runtimeWorkspaceRoots")]
     #[ts(optional = nullable)]
-    pub runtime_workspace_roots: Option<Vec<AbsolutePathBuf>>,
+    #[schemars(with = "Option<Vec<codex_utils_absolute_path::AbsolutePathBuf>>")]
+    #[ts(as = "Option<Vec<codex_utils_absolute_path::AbsolutePathBuf>>")]
+    pub runtime_workspace_roots: Option<Vec<LegacyAppPathString>>,
     #[experimental(nested)]
     #[ts(optional = nullable)]
     pub approval_policy: Option<AskForApproval>,
@@ -135,12 +141,16 @@ pub struct ThreadStartParams {
     #[experimental("thread/start.daybreakEnabled")]
     #[ts(optional = nullable)]
     pub daybreak_enabled: Option<bool>,
+    /// False opts this new root out of Daybreak propagation unless managed policy
+    /// requires it. Omitted, null, or true uses the configured enrollment rule.
+    #[experimental("thread/start.daybreakProgramPropagationEnrolled")]
+    #[ts(optional = nullable)]
+    pub daybreak_program_propagation_enrolled: Option<bool>,
     /// Optional sticky environments for this thread.
     ///
     /// Omitted selects the default environment when environment access is
     /// enabled. Empty disables environment access for turns that do not
-    /// provide a turn override. Non-empty selects the first environment as the
-    /// current turn environment.
+    /// provide a turn override. Only a sole selection is the default.
     #[experimental("thread/start.environments")]
     #[ts(optional = nullable)]
     pub environments: Option<Vec<TurnEnvironmentParams>>,
@@ -195,12 +205,16 @@ pub struct ThreadStartResponse {
     /// Saved list of disabled plugin IDs. Does not yet filter plugin capabilities.
     #[serde(default)]
     pub disabled_plugin_ids: Vec<String>,
-    pub cwd: AbsolutePathBuf,
+    #[schemars(with = "codex_utils_absolute_path::AbsolutePathBuf")]
+    #[ts(as = "codex_utils_absolute_path::AbsolutePathBuf")]
+    pub cwd: LegacyAppPathString,
     /// Thread-scoped runtime workspace roots used to materialize
     /// `:workspace_roots`.
     #[experimental("thread/start.runtimeWorkspaceRoots")]
     #[serde(default)]
-    pub runtime_workspace_roots: Vec<AbsolutePathBuf>,
+    #[schemars(with = "Vec<codex_utils_absolute_path::AbsolutePathBuf>")]
+    #[ts(as = "Vec<codex_utils_absolute_path::AbsolutePathBuf>")]
+    pub runtime_workspace_roots: Vec<LegacyAppPathString>,
     /// Environment-native paths to instruction source files currently loaded for this thread.
     #[serde(default)]
     pub instruction_sources: Vec<LegacyAppPathString>,
@@ -313,8 +327,10 @@ pub struct ThreadSettings {
     /// Saved list of disabled plugin IDs. Does not yet filter plugin capabilities.
     #[serde(default)]
     pub disabled_plugin_ids: Vec<String>,
-    pub cwd: AbsolutePathBuf,
-    /// Environments configured for future turns, in priority order, primary first.
+    #[schemars(with = "codex_utils_absolute_path::AbsolutePathBuf")]
+    #[ts(as = "codex_utils_absolute_path::AbsolutePathBuf")]
+    pub cwd: LegacyAppPathString,
+    /// Environments configured for future turns. Only a sole selection is the default.
     /// `null` means the server does not expose the selection; [] means none are selected.
     #[experimental("thread/settings.environments")]
     #[serde(default)]
@@ -365,6 +381,10 @@ pub struct ThreadSettingsUpdatedNotification {
 ///
 /// Prefer using thread_id whenever possible.
 pub struct ThreadResumeParams {
+    /// Select MCP with true or native web search with false. Omit to use existing routing.
+    #[experimental("thread/resume.useSearchMcp")]
+    #[ts(optional = nullable)]
+    pub use_search_mcp: Option<bool>,
     pub thread_id: String,
 
     /// [UNSTABLE] FOR CODEX CLOUD - DO NOT USE.
@@ -404,7 +424,9 @@ pub struct ThreadResumeParams {
     /// Replace the thread's runtime workspace roots. Paths must be absolute.
     #[experimental("thread/resume.runtimeWorkspaceRoots")]
     #[ts(optional = nullable)]
-    pub runtime_workspace_roots: Option<Vec<AbsolutePathBuf>>,
+    #[schemars(with = "Option<Vec<codex_utils_absolute_path::AbsolutePathBuf>>")]
+    #[ts(as = "Option<Vec<codex_utils_absolute_path::AbsolutePathBuf>>")]
+    pub runtime_workspace_roots: Option<Vec<LegacyAppPathString>>,
     #[experimental(nested)]
     #[ts(optional = nullable)]
     pub approval_policy: Option<AskForApproval>,
@@ -454,12 +476,16 @@ pub struct ThreadResumeResponse {
     /// Saved list of disabled plugin IDs. Does not yet filter plugin capabilities.
     #[serde(default)]
     pub disabled_plugin_ids: Vec<String>,
-    pub cwd: AbsolutePathBuf,
+    #[schemars(with = "codex_utils_absolute_path::AbsolutePathBuf")]
+    #[ts(as = "codex_utils_absolute_path::AbsolutePathBuf")]
+    pub cwd: LegacyAppPathString,
     /// Thread-scoped runtime workspace roots used to materialize
     /// `:workspace_roots`.
     #[experimental("thread/resume.runtimeWorkspaceRoots")]
     #[serde(default)]
-    pub runtime_workspace_roots: Vec<AbsolutePathBuf>,
+    #[schemars(with = "Vec<codex_utils_absolute_path::AbsolutePathBuf>")]
+    #[ts(as = "Vec<codex_utils_absolute_path::AbsolutePathBuf>")]
+    pub runtime_workspace_roots: Vec<LegacyAppPathString>,
     /// Environment-native paths to instruction source files currently loaded for this thread.
     #[serde(default)]
     pub instruction_sources: Vec<LegacyAppPathString>,
@@ -555,6 +581,10 @@ impl From<ThreadTurnsListResponse> for TurnsPage {
 ///
 /// Prefer using thread_id whenever possible.
 pub struct ThreadForkParams {
+    /// Select MCP with true or native web search with false. Omit to use existing routing.
+    #[experimental("thread/fork.useSearchMcp")]
+    #[ts(optional = nullable)]
+    pub use_search_mcp: Option<bool>,
     pub thread_id: String,
 
     /// Start from the loaded parent's effective config, tools, environments, and
@@ -613,7 +643,9 @@ pub struct ThreadForkParams {
     /// Replace the thread's runtime workspace roots. Paths must be absolute.
     #[experimental("thread/fork.runtimeWorkspaceRoots")]
     #[ts(optional = nullable)]
-    pub runtime_workspace_roots: Option<Vec<AbsolutePathBuf>>,
+    #[schemars(with = "Option<Vec<codex_utils_absolute_path::AbsolutePathBuf>>")]
+    #[ts(as = "Option<Vec<codex_utils_absolute_path::AbsolutePathBuf>>")]
+    pub runtime_workspace_roots: Option<Vec<LegacyAppPathString>>,
     #[experimental(nested)]
     #[ts(optional = nullable)]
     pub approval_policy: Option<AskForApproval>,
@@ -671,12 +703,16 @@ pub struct ThreadForkResponse {
     /// Saved list of disabled plugin IDs. Does not yet filter plugin capabilities.
     #[serde(default)]
     pub disabled_plugin_ids: Vec<String>,
-    pub cwd: AbsolutePathBuf,
+    #[schemars(with = "codex_utils_absolute_path::AbsolutePathBuf")]
+    #[ts(as = "codex_utils_absolute_path::AbsolutePathBuf")]
+    pub cwd: LegacyAppPathString,
     /// Thread-scoped runtime workspace roots used to materialize
     /// `:workspace_roots`.
     #[experimental("thread/fork.runtimeWorkspaceRoots")]
     #[serde(default)]
-    pub runtime_workspace_roots: Vec<AbsolutePathBuf>,
+    #[schemars(with = "Vec<codex_utils_absolute_path::AbsolutePathBuf>")]
+    #[ts(as = "Vec<codex_utils_absolute_path::AbsolutePathBuf>")]
+    pub runtime_workspace_roots: Vec<LegacyAppPathString>,
     /// Environment-native paths to instruction source files currently loaded for this thread.
     #[serde(default)]
     pub instruction_sources: Vec<LegacyAppPathString>,
@@ -735,11 +771,15 @@ pub struct ThreadArchiveParams {
 #[ts(export_to = "v2/")]
 pub struct ThreadArchiveResponse {}
 
-#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, JsonSchema, TS)]
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, JsonSchema, TS, ExperimentalApi)]
 #[serde(rename_all = "camelCase")]
 #[ts(export_to = "v2/")]
 pub struct ThreadDeleteParams {
     pub thread_id: String,
+    /// Verified saved TUI side chats to include in the same deletion.
+    #[experimental("thread/delete.savedSideChatIds")]
+    #[ts(optional = nullable)]
+    pub saved_side_chat_ids: Option<Vec<String>>,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, JsonSchema, TS)]
@@ -1573,7 +1613,8 @@ pub struct ThreadSearchParams {
     /// If false or null, only non-archived threads are returned.
     #[ts(optional = nullable)]
     pub archived: Option<bool>,
-    /// Required substring/full-text query for thread search.
+    /// Required substring/full-text query. `thread/search/stream` limits this to 65,536
+    /// UTF-8 bytes after trimming surrounding whitespace.
     pub search_term: String,
 }
 
@@ -1670,6 +1711,37 @@ pub struct ThreadSearchResponse {
     /// at the start of the page timestamp so same-second updates are not skipped.
     pub backwards_cursor: Option<String>,
 }
+
+/// A best-effort incremental batch for `thread/search/stream`. Match `requestId` to the request
+/// on this connection. Only a small subset of verified matches may be emitted; rows are unique
+/// and arrive in discovery order, but may be dropped under load or fall outside the final sorted
+/// page. Thread fields use stored metadata
+/// and the current watched status; live thread settings are enriched in the final response.
+/// Replace provisional rows with the authoritative final response. No partials follow it or an error.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, JsonSchema, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export_to = "v2/")]
+pub struct ThreadSearchPartialNotification {
+    pub request_id: RequestId,
+    pub data: Vec<ThreadSearchResult>,
+}
+
+/// Request cancellation on the same connection. `thread/search/cancel` targets only
+/// `thread/search`; `thread/search/stream/cancel` targets only `thread/search/stream`.
+/// Cancellation is idempotent: the cancel response acknowledges the request, and an interrupted
+/// search completes with an error after its subprocess is stopped and reaped. If completion races
+/// cancellation, the original search may still succeed. An already-completed search is unaffected.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq, JsonSchema, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export_to = "v2/")]
+pub struct ThreadSearchCancelParams {
+    pub request_id: RequestId,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq, JsonSchema, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export_to = "v2/")]
+pub struct ThreadSearchCancelResponse {}
 
 /// Parameters for searching visible message occurrences within one paginated thread.
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq, JsonSchema, TS)]
@@ -1798,21 +1870,60 @@ pub struct ThreadReadResponse {
 /// Sequential calls on the same loaded thread can reuse Guardian history across
 /// direct reviews and live approvals. The reviewer keeps a separate conversation
 /// from the actor and follows the parent thread's normal persistence settings.
-/// A retry evaluates the final call again under the current policy.
+/// A retry evaluates the supplied call again under the current policy.
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, JsonSchema, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export_to = "v2/")]
 pub struct ThreadGuardianReviewParams {
     pub thread_id: String,
+    /// A plaintext Responses API function_call or custom_tool_call to assess against
+    /// the idle thread's history. The call is neither appended nor executed.
+    pub tool_call: Box<ResponseItem>,
+    /// Supply parent evidence for the injected worker history on an ephemeral thread.
+    #[ts(optional = nullable)]
+    pub root_evidence: Option<GuardianRootEvidence>,
+}
+
+/// Parent evidence is scoped to this review. Inject the worker history with thread/inject_items.
+#[derive(Serialize, Deserialize, Clone, PartialEq, JsonSchema, TS)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[ts(export_to = "v2/")]
+pub struct GuardianRootEvidence {
+    /// Bounded parent messages in recorded order.
+    pub messages: Vec<GuardianRootEvidenceMessage>,
+    pub missing_user_instructions: bool,
+    pub missing_assistant_context: bool,
+}
+
+impl std::fmt::Debug for GuardianRootEvidence {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("GuardianRootEvidence")
+            .finish_non_exhaustive()
+    }
+}
+
+#[derive(Serialize, Deserialize, Clone, PartialEq, JsonSchema, TS)]
+#[serde(
+    tag = "role",
+    content = "text",
+    rename_all = "camelCase",
+    deny_unknown_fields
+)]
+#[ts(export_to = "v2/")]
+pub enum GuardianRootEvidenceMessage {
+    User(String),
+    Assistant(String),
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, JsonSchema, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export_to = "v2/")]
 pub struct ThreadGuardianReviewResponse {
+    /// True if Codex used the supplied root evidence.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub used_root_evidence: bool,
     pub call_id: String,
-    /// Null when current policy or a remembered approval skips review.
-    pub assessment: Option<ThreadGuardianAssessment>,
+    pub assessment: ThreadGuardianAssessment,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, JsonSchema, TS)]

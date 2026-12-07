@@ -1,5 +1,6 @@
 //! Exercises retained review history through compaction, resume, fork, and eviction.
 
+use anyhow::Context;
 use anyhow::Result;
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
@@ -29,6 +30,7 @@ use codex_thread_store::ForkBoundary;
 use codex_thread_store::InMemoryThreadStore;
 use codex_thread_store::LoadThreadHistoryParams;
 use codex_thread_store::PrepareForkParams;
+use core_test_support::AnswerPrompt;
 use core_test_support::responses::ev_assistant_message;
 use core_test_support::responses::ev_completed;
 use core_test_support::responses::ev_function_call;
@@ -131,6 +133,7 @@ async fn guardian_history_survives_restart_and_user_fork(
             .fork_prepared_thread(
                 codex_core::StartThreadOptions::new(initial.config.clone()),
                 prepared,
+                codex_thread_store::InheritedHistoryVisibility::Full,
             )
             .await?
     } else {
@@ -631,9 +634,9 @@ async fn guardian_answers_survive_compaction_and_eviction() -> Result<()> {
     })
     .await;
     test.codex
-        .submit(Op::UserInputAnswer {
-            id: question.turn_id,
-            response: RequestUserInputResponse {
+        .answer_question(
+            &question,
+            RequestUserInputResponse {
                 answers: HashMap::from([(
                     "publish".to_owned(),
                     RequestUserInputAnswer {
@@ -641,7 +644,7 @@ async fn guardian_answers_survive_compaction_and_eviction() -> Result<()> {
                     },
                 )]),
             },
-        })
+        )
         .await?;
     wait_for_event(&test.codex, |event| {
         matches!(event, EventMsg::TurnComplete(_))
@@ -754,8 +757,10 @@ async fn guardian_storage_policy_applies_before_capture_and_resume(
     budgeting: codex_guardian_context::ContextBudgeting,
 ) -> Result<()> {
     use codex_guardian_context as guardian_context;
+    use codex_history::RetainedContextEntry::AssistantMessage;
     const HISTORY_ENTRIES: usize = 140;
     const FIXED_ENTRY_LIMIT: usize = 128;
+    const FIXED_ASSISTANT_LIMIT: usize = 8;
     const ENTRY_TOKENS: usize = 900;
     skip_if_no_network!(Ok(()));
     let server = start_mock_server().await;
@@ -812,6 +817,18 @@ async fn guardian_storage_policy_applies_before_capture_and_resume(
             guardian_context::ContextBudgeting::Elastic => originals.as_slice(),
         };
         assert_eq!(retained, expected);
+        let assistant_count = history
+            .retained_context()
+            .context("retained context")?
+            .ordered_entries()
+            .filter(|(_, entry)| matches!(entry, AssistantMessage(_)))
+            .count();
+        let expected_count = if budgeting == guardian_context::ContextBudgeting::Elastic {
+            HISTORY_ENTRIES
+        } else {
+            FIXED_ASSISTANT_LIMIT
+        };
+        assert_eq!(assistant_count, expected_count);
     }
     test.codex.shutdown_and_wait().await?;
     Ok(())

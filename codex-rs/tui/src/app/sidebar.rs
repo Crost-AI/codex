@@ -2,6 +2,7 @@
 //! can paint the closing frames and reverse direction if reopened mid-slide.
 
 use super::App;
+use super::agent_navigation::AgentNavigationState;
 use super::pane_motion::PaneMotion;
 use super::side_pane;
 use super::side_pane::SidePaneLayout;
@@ -15,6 +16,7 @@ use crate::sidebar_chooser::ChatTabs;
 use crate::sidebar_chooser::ChooserScroll;
 use crate::sidebar_chooser::Discovery;
 use crate::sidebar_tab_strip::SidebarTab;
+use crate::terminal_hyperlinks::ReaderLink;
 use crate::tui::Tui;
 use codex_app_server_protocol::ServerNotification;
 use codex_app_server_protocol::ThreadItemPayload;
@@ -29,6 +31,7 @@ pub(super) enum SidebarContent {
     Chooser,
     Chat(ThreadId),
     Document(uuid::Uuid),
+    Subagents,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -65,6 +68,7 @@ impl SideCreation {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum ChooserSelection {
+    Agent(ThreadId),
     New,
     Chat(ThreadId),
     Retry,
@@ -78,6 +82,7 @@ pub(super) struct SidebarInputState {
     pub(super) choice: ChooserSelection,
     scroll: ChooserScroll,
     content: SidebarContent,
+    focus: Option<PaneFocus>,
     showing_file_path: bool,
     file_path_scroll: usize,
 }
@@ -89,9 +94,14 @@ pub(super) struct SidebarPane {
     pub(super) files: Option<super::sidebar_files::Files>,
     pub(super) opened_files: Vec<codex_utils_path_uri::PathUri>,
     pub(super) documents: HashMap<uuid::Uuid, super::sidebar_document::Document>,
+    pub(super) pending_documents: HashMap<
+        crate::backend_id::BackendId,
+        std::collections::VecDeque<crate::open_in_codex::DocumentRequest>,
+    >,
     pub(super) focus_document_request: Option<uuid::Uuid>,
     content: SidebarContent,
     tabs: Vec<SidebarTab>,
+    pub(super) agents: super::sidebar_subagents::Overview,
     // The chooser keeps the same order when an attached chat becomes a live tab.
     choices: Vec<SideChat>,
     // A snapshot of the visible rows at the last explicit chooser refresh.
@@ -108,11 +118,20 @@ pub(super) struct SidebarPane {
     pub(super) file_preview_unavailable: Option<&'static str>,
     pub(super) tabs_revision: usize,
     focus: Option<PaneFocus>,
+    hidden: bool,
     motion: PaneMotion,
 }
 
 impl SidebarPane {
-    pub(super) fn visible_link_at(&self, column: u16, row: u16) -> Option<String> {
+    pub(super) fn cancel_scrollback_cycle(&mut self) {
+        if let Discovery::Loading { cycle, .. } = &mut self.discovery {
+            *cycle = false;
+        }
+        self.opening
+            .take_if(|opening| opening.scrollback_origin.is_some());
+    }
+
+    pub(super) fn visible_link_at(&self, column: u16, row: u16) -> Option<ReaderLink> {
         let SidebarContent::Document(id) = self.visible_content()? else {
             return None;
         };
@@ -127,12 +146,11 @@ impl SidebarPane {
         let selected = self.visible_content();
         let visible = visible && self.close.is_none();
         for (&id, doc) in &mut self.documents {
+            let visible = visible && selected == Some(SidebarContent::Document(id));
+            let path_visible = visible && doc.path_actions_available();
+            doc.path_actions.finish_copy(completion, path_visible);
             if let Some((view, cells)) = doc.reader()
-                && view.finish_copy(
-                    cells,
-                    completion,
-                    visible && selected == Some(SidebarContent::Document(id)),
-                ) == Some(true)
+                && view.finish_copy(cells, completion, visible) == Some(true)
             {
                 view.jump_to_latest();
             }
@@ -152,20 +170,24 @@ impl SidebarPane {
     }
 
     pub(super) fn show(&mut self, content: SidebarContent, focus: PaneFocus) {
+        let resume_chooser = self.hidden && self.content == SidebarContent::Chooser;
+        self.hidden = false;
         if self.content != content {
             self.cancel_hidden_document_primary(/*visible*/ false);
         }
         self.focus_document_request = None;
+        self.agents.pending_link = None;
         if self.content != content {
             self.showing_file_path = false;
         }
         match content {
             SidebarContent::Chat(id) => {
-                self.add_tab(id);
-                self.visit(SidebarTab::Chat(id));
+                self.visit_chat(id);
             }
             SidebarContent::Chooser
-                if self.focus.is_none() || matches!(self.content, SidebarContent::Chat(_)) =>
+                if !resume_chooser
+                    && (self.focus.is_none()
+                        || matches!(self.content, SidebarContent::Chat(_))) =>
             {
                 self.reset_choice();
             }
@@ -173,6 +195,13 @@ impl SidebarPane {
                 let tab = SidebarTab::Document(id);
                 self.add_document_tab(id);
                 self.visit(tab);
+            }
+            SidebarContent::Subagents => {
+                if !self.tabs.contains(&SidebarTab::Subagents) {
+                    self.tabs.push(SidebarTab::Subagents);
+                    self.tabs_revision += 1;
+                }
+                self.visit(SidebarTab::Subagents);
             }
             SidebarContent::Chooser => {}
         }
@@ -204,6 +233,14 @@ impl SidebarPane {
             opening: self.opening.as_ref(),
             ids: &self.tabs,
             choices: &self.choices,
+            agents: &self.agents.rows,
+            agent_title: self.agents.detail.and_then(|id| {
+                self.agents
+                    .rows
+                    .iter()
+                    .find(|agent| agent.id == id)
+                    .map(|agent| agent.name.as_str())
+            }),
             latest_prompts: &self.latest_prompts,
             selected: self.visits.last().copied(),
             files: self
@@ -219,23 +256,76 @@ impl SidebarPane {
         }
     }
 
+    pub(super) fn sync_agent_rows(&mut self, nav: &AgentNavigationState) {
+        let rows = self.agents.chooser_rows(nav);
+        let reordered = self
+            .agents
+            .rows
+            .iter()
+            .map(|agent| agent.id)
+            .ne(rows.iter().map(|agent| agent.id));
+        let selection = self.input_state().choice;
+        self.agents.rows = rows;
+        if reordered || self.chat_tabs().agent_is_disabled(self.choice) {
+            self.restore_choice(selection);
+            self.tabs_revision += 1;
+        }
+    }
+
+    fn restore_choice(&mut self, selection: ChooserSelection) {
+        let tabs = self.chat_tabs();
+        let index = match selection {
+            ChooserSelection::New => Some(0),
+            ChooserSelection::Chat(id) => tabs.choice_index(id),
+            ChooserSelection::Agent(id) => tabs
+                .agent_index(id)
+                .filter(|&index| !tabs.agent_is_disabled(index)),
+            ChooserSelection::File(offset) => {
+                Some(tabs.file_start() + offset).filter(|&index| tabs.file(index).is_some())
+            }
+            ChooserSelection::Retry => {
+                Some(tabs.choices.len() + 1).filter(|&index| tabs.retry_row(index))
+            }
+        };
+        if let Some(index) = index {
+            self.choice = index;
+        } else {
+            self.reset_choice();
+        }
+    }
+
     pub(super) fn set_discovery(&mut self, discovery: Discovery) {
-        let file = self.chat_tabs().file_offset(self.choice);
-        if matches!(discovery, Discovery::Failed(_)) && self.choices.is_empty() {
-            self.choice = 1;
-        }
+        let selection = self.input_state().choice;
         self.discovery = discovery;
-        if let Some(offset) = file {
-            self.choice = self.chat_tabs().file_start() + offset;
+        if self.choices.is_empty()
+            && matches!(self.discovery, Discovery::Failed(_))
+            && selection == ChooserSelection::New
+        {
+            self.choice = 1;
+        } else {
+            self.restore_choice(selection);
         }
-        self.choice = self.choice.min(self.chat_tabs().choice_count() - 1);
         self.tabs_revision += 1;
     }
 
+    pub(super) fn invalidate_discovery(
+        &mut self,
+        owner: Option<crate::backend_id::BackendId>,
+    ) -> Option<bool> {
+        if let Discovery::Loading {
+            backend_id, cycle, ..
+        } = self.discovery
+            && owner.is_none_or(|id| id == backend_id)
+        {
+            self.set_discovery(Discovery::Idle);
+            return Some(cycle);
+        }
+        None
+    }
+
     pub(super) fn update_saved_chats(&mut self, mut chats: Vec<SideChat>) {
-        let file = self.chat_tabs().file_offset(self.choice);
-        let selection = self.chat_tabs().choice(self.choice);
-        let keep_new = self.choice == 0 && !self.choices.is_empty();
+        let selection = self.input_state().choice;
+        let was_empty = self.choices.is_empty();
         for chat in &mut self.choices {
             if !self.tabs.contains(&SidebarTab::Chat(chat.id)) {
                 continue;
@@ -254,12 +344,10 @@ impl SidebarPane {
         self.choices = chats;
         if reordered {
             self.tabs_revision += 1;
-            if let Some(offset) = file {
-                self.choice = self.chat_tabs().file_start() + offset;
-            } else if let Some(index) = selection.and_then(|id| self.chat_tabs().choice_index(id)) {
-                self.choice = index;
-            } else if !keep_new {
+            if selection == ChooserSelection::New && was_empty {
                 self.reset_choice();
+            } else {
+                self.restore_choice(selection);
             }
         }
     }
@@ -302,7 +390,7 @@ impl SidebarPane {
     pub(super) fn selected_chat(&self) -> Option<ThreadId> {
         self.visits.iter().rev().find_map(|tab| match *tab {
             SidebarTab::Chat(id) => Some(id),
-            SidebarTab::Document(_) => None,
+            SidebarTab::Document(_) | SidebarTab::Subagents => None,
         })
     }
 
@@ -313,16 +401,25 @@ impl SidebarPane {
         self.documents.get_mut(&id)
     }
 
+    pub(super) fn diff_tab(&self) -> Option<uuid::Uuid> {
+        self.documents
+            .iter()
+            .find_map(|(&id, doc)| doc.is_diff().then_some(id))
+    }
+
     pub(super) fn document_title(&self, id: uuid::Uuid, width: usize) -> String {
         let Some(document) = self.documents.get(&id) else {
             return String::new();
         };
+        if document.is_diff() {
+            return "Diff".to_owned();
+        }
         let path = document.path.inferred_native_path_string();
         let parts: Vec<_> = path.rsplit(['/', '\\']).collect();
         let depth = self
             .documents
             .values()
-            .filter(|other| other.path != document.path)
+            .filter(|other| !other.is_diff() && other.path != document.path)
             .map(|other| {
                 parts
                     .iter()
@@ -339,7 +436,7 @@ impl SidebarPane {
         let mut index = 1;
         let mut collision = false;
         for (&other_id, other) in &self.documents {
-            if other_id == id {
+            if other_id == id || other.is_diff() {
                 continue;
             }
             let other_path = other.path.inferred_native_path_string();
@@ -371,11 +468,25 @@ impl SidebarPane {
     }
 
     pub(super) fn remove_document(&mut self, id: uuid::Uuid) {
-        self.documents.remove(&id);
+        let is_diff = self.documents.remove(&id).is_some_and(|doc| doc.is_diff());
         let tab = SidebarTab::Document(id);
         self.tabs.retain(|other| *other != tab);
         self.visits.retain(|other| *other != tab);
         self.tabs_revision += 1;
+        if is_diff && self.content == SidebarContent::Document(id) {
+            self.content = SidebarContent::Chooser;
+            self.focus = None;
+            self.hidden = false;
+            self.motion = PaneMotion::default();
+        }
+    }
+
+    pub(super) fn close_agents(&mut self) -> bool {
+        self.agents.detail = None;
+        self.tabs.retain(|tab| *tab != SidebarTab::Subagents);
+        self.visits.retain(|tab| *tab != SidebarTab::Subagents);
+        self.tabs_revision += 1;
+        self.visible_content() == Some(SidebarContent::Subagents)
     }
 
     pub(super) fn input_state(&self) -> SidebarInputState {
@@ -386,6 +497,8 @@ impl SidebarPane {
             ChooserSelection::Retry
         } else if let Some(offset) = tabs.file_offset(self.choice) {
             ChooserSelection::File(offset)
+        } else if let Some(agent) = tabs.agent(self.choice) {
+            ChooserSelection::Agent(agent.id)
         } else {
             ChooserSelection::New
         };
@@ -395,6 +508,7 @@ impl SidebarPane {
             choice,
             scroll: self.chooser_scroll,
             content: self.content,
+            focus: self.focus,
             showing_file_path: self.showing_file_path,
             file_path_scroll: self.file_path_scroll,
         }
@@ -403,13 +517,26 @@ impl SidebarPane {
     fn add_tab(&mut self, id: ThreadId) {
         if !self.tabs.contains(&SidebarTab::Chat(id)) {
             if self.chat_tabs().choice_index(id).is_none() {
-                if self.chat_tabs().file_offset(self.choice).is_some() {
-                    self.choice += 1;
-                }
+                let selection = self.input_state().choice;
                 self.choices.push(id.into());
+                self.restore_choice(selection);
             }
             self.tabs.push(SidebarTab::Chat(id));
             self.tabs_revision += 1;
+        }
+    }
+
+    fn visit_chat(&mut self, id: ThreadId) {
+        self.add_tab(id);
+        self.visit(SidebarTab::Chat(id));
+        self.opening = None;
+    }
+
+    pub(super) fn select_chat(&mut self, id: ThreadId, fullscreen: bool) {
+        if fullscreen {
+            self.show(SidebarContent::Chat(id), PaneFocus::Sidebar);
+        } else {
+            self.visit_chat(id);
         }
     }
 
@@ -428,8 +555,10 @@ impl SidebarPane {
     }
 
     pub(super) fn hide(&mut self) {
+        self.hidden |= self.focus.is_some();
         self.cancel_hidden_document_primary(/*visible*/ false);
         self.focus_document_request = None;
+        self.agents.pending_link = None;
         self.opening = None;
         self.showing_file_path = false;
         if let Some(files) = &mut self.files {
@@ -455,8 +584,10 @@ impl SidebarPane {
             self.remove_choice(id);
         }
         if self.content == SidebarContent::Chat(id) {
-            self.content = match self.selected_chat() {
-                Some(child) => SidebarContent::Chat(child),
+            self.content = match self.recent_tab(/*excluding*/ None) {
+                Some(SidebarTab::Chat(child)) => SidebarContent::Chat(child),
+                Some(SidebarTab::Subagents) => SidebarContent::Subagents,
+                Some(SidebarTab::Document(doc)) => SidebarContent::Document(doc),
                 None => {
                     self.hide();
                     self.motion = PaneMotion::default();
@@ -475,18 +606,19 @@ impl SidebarPane {
             self.opening = None;
         }
         if let Some(index) = self.chat_tabs().choice_index(id) {
+            let selection = self.input_state().choice;
             self.choices.remove(index - 1);
-            if index < self.choice {
-                self.choice -= 1;
-            }
-            let last = if self.files.is_some() {
-                self.chat_tabs().choice_count() - 1
+            if selection == ChooserSelection::Chat(id) {
+                self.choice = index.min(self.chat_tabs().choice_count() - 1);
             } else {
-                self.choices.len()
-            };
-            self.choice = self.choice.min(last);
+                self.restore_choice(selection);
+            }
             self.tabs_revision += 1;
         }
+    }
+
+    pub(super) fn hidden_content(&self) -> Option<SidebarContent> {
+        (self.hidden && self.focus.is_none()).then_some(self.content)
     }
 
     pub(super) fn visible_content(&self) -> Option<SidebarContent> {
@@ -501,12 +633,44 @@ impl App {
         self.conversation_frame.panel_area().or_else(|| {
             match side_pane::split_layout(self, tui, screen) {
                 Some(SidebarLayout::Panel { sidebar, .. }) => Some(sidebar),
-                _ if screen.width < 100 && self.chooser_focus() == Some(PaneFocus::Sidebar) => {
+                _ if screen.width < side_pane::MIN_SPLIT_WIDTH
+                    && self.chooser_focus() == Some(PaneFocus::Sidebar) =>
+                {
                     Some(screen)
                 }
                 _ => None,
             }
         })
+    }
+
+    pub(super) fn invalidate_saved_chat_discovery(
+        &mut self,
+        server: &AppServerSession,
+        thread: ThreadId,
+        removed: bool,
+        displayed: bool,
+    ) {
+        let backend_id = server.backend_id();
+        let displayed_parent = displayed.then(|| self.sidebar_parent()).flatten();
+        let mut restart = None;
+        for (parent, pane) in &mut self.threads.sidebars {
+            if let Some(cycle) = pane.invalidate_discovery(Some(backend_id))
+                && *parent == displayed_parent
+                && (cycle || pane.visible_content() == Some(SidebarContent::Chooser))
+            {
+                restart = Some(cycle);
+            }
+            if removed
+                && pane.opening.as_ref().is_some_and(|opening| {
+                    opening.target.backend_id == backend_id && opening.target.child == thread
+                })
+            {
+                pane.opening = None;
+            }
+        }
+        if let (Some(parent), Some(cycle)) = (displayed_parent, restart) {
+            self.discover_saved_chats(server, parent, cycle);
+        }
     }
 
     pub(super) fn refresh_visible_side_chat_prompts(
@@ -519,7 +683,7 @@ impl App {
         let area = (self.sidebar_parent() == Some(parent))
             .then(|| self.chooser_area(tui))
             .flatten();
-        let Some(pane) = self.sidebars.get_mut(&Some(parent)) else {
+        let Some(pane) = self.threads.sidebars.get_mut(&Some(parent)) else {
             return;
         };
         let ids = area.map_or_else(Vec::new, |area| {
@@ -557,6 +721,7 @@ impl App {
             _ => return,
         };
         let Some(chat) = self
+            .threads
             .sidebars
             .values_mut()
             .find_map(|pane| pane.choices.iter_mut().find(|chat| chat.id == id))
@@ -577,7 +742,7 @@ impl App {
     }
 
     fn side_creation_pending(&self, owner: crate::backend_id::BackendId) -> bool {
-        self.sidebars.values().any(|pane| {
+        self.threads.sidebars.values().any(|pane| {
             pane.creation
                 .as_ref()
                 .is_some_and(|creation| creation.owner == owner && creation.request().is_some())
@@ -612,15 +777,19 @@ impl App {
 
     pub(super) fn sidebar_parent(&self) -> Option<ThreadId> {
         self.active_side_parent_thread_id()
+            .or_else(|| self.displayed_docked_agent().map(|(parent, _)| parent))
             .or_else(|| self.current_displayed_thread_id())
     }
 
     pub(super) fn sidebar(&self) -> Option<&SidebarPane> {
-        self.sidebars.get(&self.sidebar_parent())
+        self.threads.sidebars.get(&self.sidebar_parent())
     }
 
     pub(super) fn sidebar_mut(&mut self) -> &mut SidebarPane {
-        self.sidebars.entry(self.sidebar_parent()).or_default()
+        self.threads
+            .sidebars
+            .entry(self.sidebar_parent())
+            .or_default()
     }
 
     pub(super) fn chooser_focus(&self) -> Option<PaneFocus> {
@@ -631,14 +800,17 @@ impl App {
 
     pub(super) fn panel_focus(&self) -> Option<PaneFocus> {
         let pane = self.sidebar()?;
-        match pane.content {
-            SidebarContent::Chooser | SidebarContent::Document(_) => pane.focus,
-            SidebarContent::Chat(_) => None,
-        }
+        pane.focus.filter(|_| {
+            !(matches!(pane.content, SidebarContent::Chat(_))
+                || pane.content == SidebarContent::Subagents && pane.agents.detail.is_some())
+        })
     }
 
     pub(super) fn sidebar_has_focus(&self) -> bool {
         self.active_side_parent_thread_id().is_some()
+            || self
+                .docked_agent()
+                .is_some_and(|(_, agent)| self.current_displayed_thread_id() == Some(agent))
             || self.panel_focus() == Some(PaneFocus::Sidebar)
     }
 }
@@ -677,12 +849,12 @@ pub(super) fn paint_layout(app: &mut App, tui: &Tui, area: Rect) -> Option<Sideb
         && app.side_retention_enabled(tui)
         && !app.conversation_frame.has_caller_inset();
     let animate = allowed
-        && area.width >= 100
+        && area.width >= side_pane::MIN_SPLIT_WIDTH
         && app.local_settings.tui.animations
         && app.pane_resize.is_none()
         && app.divider_drag.is_none();
     let parent = app.sidebar_parent();
-    let pane = app.sidebars.get_mut(&parent)?;
+    let pane = app.threads.sidebars.get_mut(&parent)?;
     let open = pane.focus.is_some();
     let fraction = pane
         .motion
@@ -692,7 +864,7 @@ pub(super) fn paint_layout(app: &mut App, tui: &Tui, area: Rect) -> Option<Sideb
     }
     let content = pane.content;
     let focus = pane.focus.unwrap_or(PaneFocus::Main);
-    let [main, sidebar] = if zoomed_document || area.width < 100 {
+    let [main, sidebar] = if zoomed_document || area.width < side_pane::MIN_SPLIT_WIDTH {
         if focus == PaneFocus::Main {
             return None;
         }
@@ -710,7 +882,12 @@ pub(super) fn content_layout(
     [main, sidebar]: [Rect; 2],
 ) -> Option<SidebarLayout> {
     match content {
-        SidebarContent::Chooser | SidebarContent::Document(_) => (app.sidebar_chooser_available()
+        SidebarContent::Subagents if app.docked_agent().is_some() => {
+            let (_, agent) = app.docked_agent()?;
+            side_pane::pair_layout(app, agent, [main, sidebar]).map(SidebarLayout::Chat)
+        }
+        SidebarContent::Chooser | SidebarContent::Document(_) | SidebarContent::Subagents => (app
+            .sidebar_chooser_available()
             && (focus == PaneFocus::Main || app.chat_widget.completion_can_yield_focus()))
         .then_some(SidebarLayout::Panel {
             main,

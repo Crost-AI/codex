@@ -32,6 +32,7 @@ use codex_protocol::request_user_input::RequestUserInputResponse;
 use codex_protocol::user_input::UserInput;
 use codex_utils_path_uri::LegacyAppPathString;
 use codex_utils_path_uri::PathUri;
+use core_test_support::AnswerPrompt;
 use core_test_support::TestTargetOs;
 use core_test_support::apps_test_server::AppsTestServer;
 use core_test_support::apps_test_server::apps_enabled_builder;
@@ -499,12 +500,7 @@ async fn environment_requires_loadable_managed_hooks_at_startup_and_readiness() 
 
     config.environment_hooks.pre_tool_use[0].matcher = Some("^Bash$".to_string());
     thread.environment_ready(&selection, config).await?;
-    assert!(
-        thread
-            .config_snapshot()
-            .await
-            .is_primary_environment_configured()
-    );
+    assert!(thread.config_snapshot().await.are_environments_configured());
     thread.shutdown_and_wait().await?;
     Ok(())
 }
@@ -977,14 +973,14 @@ async fn session_hooks_survive_turn_skill_discovery_failure() -> Result<()> {
     fixture
         .test
         .codex
-        .submit(Op::RequestPermissionsResponse {
-            id: request.call_id,
-            response: codex_protocol::request_permissions::RequestPermissionsResponse {
-                permissions: request.permissions,
+        .answer_permissions(
+            &request,
+            codex_protocol::request_permissions::RequestPermissionsResponse {
+                permissions: request.permissions.clone(),
                 scope: codex_protocol::request_permissions::PermissionGrantScope::Turn,
                 strict_auto_review: false,
             },
-        })
+        )
         .await?;
     wait_for_event(&fixture.test.codex, |event| {
         matches!(event, EventMsg::TurnComplete(_))
@@ -1070,9 +1066,9 @@ async fn executor_stop_hook_uses_plugin_policy_refreshed_during_turn() -> Result
     fixture
         .test
         .codex
-        .submit(Op::UserInputAnswer {
-            id: request.turn_id,
-            response: RequestUserInputResponse {
+        .answer_question(
+            &request,
+            RequestUserInputResponse {
                 answers: HashMap::from([(
                     "continue".to_string(),
                     RequestUserInputAnswer {
@@ -1080,7 +1076,7 @@ async fn executor_stop_hook_uses_plugin_policy_refreshed_during_turn() -> Result
                     },
                 )]),
             },
-        })
+        )
         .await?;
     wait_for_event(&fixture.test.codex, |event| {
         matches!(event, EventMsg::TurnComplete(_))
@@ -1289,7 +1285,7 @@ async fn executor_stop_hook_rejects_mismatched_environment() -> Result<()> {
             let executor_url = format!("ws://{executor_address}");
             drop(listener);
             let runtime_paths = ExecServerRuntimeOptions::new(
-                std::env::current_exe()?,
+                core_test_support::exec_server_helper_exe()?,
                 /*codex_linux_sandbox_exe*/ None,
             )?;
             let http_client_factory = fixture.test.config.http_client_factory();
@@ -1854,6 +1850,7 @@ impl ExecutorHookFixture {
                     windows_sandbox_type: self.test.config.permissions.windows_sandbox_type,
                     use_legacy_landlock: self.test.config.features.use_legacy_landlock(),
                     exec_policy: None,
+                    plugins: Default::default(),
                     mcp_policy: None,
                     network_policy: None,
                     selected_capability_roots: self

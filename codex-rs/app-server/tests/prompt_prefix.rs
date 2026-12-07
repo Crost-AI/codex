@@ -1,5 +1,5 @@
-//! Compare model-visible prefixes from two app-server versions using the same client and inputs.
-//! The contract runner supplies a released CLI; ordinary runs use the current binary twice.
+//! Compare model-visible prefixes from two app-server versions using the same catalog and inputs.
+//! The contract runner supplies a released CLI; ordinary runs check same-version determinism.
 //! Resume coverage checks that changed tool declarations leave the retained prefix intact.
 
 #[path = "prompt_prefix/resume_tests.rs"]
@@ -17,12 +17,21 @@ use core_test_support::responses;
 use pretty_assertions::assert_eq;
 use serde_json::Value;
 use serde_json::json;
+use sha2::Digest;
+use sha2::Sha256;
 use std::time::Duration;
 use tempfile::TempDir;
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn prompt_prefix_matches_release() -> Result<()> {
     let release = std::env::var_os("CONTRACT_EXECUTOR_BIN").map(std::path::PathBuf::from);
+    // Catalog content is an input to the harness. Give both executors the same
+    // current catalog so normal model and prompt updates cannot cause skew.
+    let catalog_dir = TempDir::new()?;
+    let catalog_path = catalog_dir.path().join("models.json");
+    const MODEL: &str = "gpt-6-astra";
+    let catalog = codex_models_manager::bundled_models_response()?;
+    std::fs::write(&catalog_path, serde_json::to_vec(&catalog)?)?;
     let mut prefixes = Vec::new();
 
     for program in [release.as_deref(), None] {
@@ -37,10 +46,12 @@ async fn prompt_prefix_matches_release() -> Result<()> {
         )
         .await;
         let home = TempDir::new()?;
-        // Use each binary's bundled model catalog and feature defaults. Supplying a
-        // catalog or base instructions from the test would hide changes to them.
         MockResponsesConfig::new(&server.uri())
-            .with_model("gpt-6-astra")
+            .with_model(MODEL)
+            .with_root_config(&format!(
+                "model_catalog_json = {}",
+                serde_json::to_string(&catalog_path)?
+            ))
             // CCA disables bundled skills in its orchestrator.
             .with_root_config("skills.bundled.enabled = false")
             .write(home.path())?;
@@ -100,7 +111,7 @@ async fn prompt_prefix_matches_release() -> Result<()> {
         let environment = app.auto_env_params()?;
         for (value, replacement) in [
             (environment.cwd.as_str(), "<ENVIRONMENT_CWD>"),
-            (thread.cwd.to_string_lossy().as_ref(), "<CWD>"),
+            (thread.cwd.as_str(), "<CWD>"),
             (home.path().to_string_lossy().as_ref(), "<CODEX_HOME>"),
             (thread.id.as_str(), "<THREAD_ID>"),
             (thread.session_id.as_str(), "<SESSION_ID>"),
@@ -117,16 +128,86 @@ async fn prompt_prefix_matches_release() -> Result<()> {
 
     if release.is_some() && prefixes[0] != prefixes[1] {
         let mut released: Value = serde_json::from_str(&prefixes[0])?;
-        let current: Value = serde_json::from_str(&prefixes[1])?;
+        let mut current: Value = serde_json::from_str(&prefixes[1])?;
+        // Accept only the standalone goals hint after permissions on older releases.
+        let goals_hint = json!({
+            "type": "input_text",
+            "text": "<tools>\nDeferred tool namespaces:\n- goals: Tools in the goals namespace.\n</tools>",
+        });
+        accept_deferred_question_rollout(&mut released, &mut current, &goals_hint);
+        if released.pointer("/input/2/content/1") != Some(&goals_hint)
+            && current["input"][2]["role"] == "developer"
+            && let Some(content) = current["input"][2]["content"].as_array_mut()
+            && content.len() == 2
+            && content[1] == goals_hint
+        {
+            content.pop();
+        }
+        prefixes[1] = serde_json::to_string_pretty(&current)?;
         accept_spawn_agent_shortlist_rollout(&mut released, &current);
         accept_default_tool_description_rollouts(&mut released, &current);
+        // Releases before #19024 append the catalog's Default block after permissions.
+        // Accept only its removal from this position in the startup developer message.
+        if let Some(default) = catalog
+            .models
+            .iter()
+            .find(|model| model.slug == MODEL)
+            .and_then(|model| model.model_messages.as_ref())
+            .and_then(|messages| messages.collaboration_modes.as_ref())
+            .and_then(|modes| modes.default.as_deref())
+            && released["input"][2]["role"] == "developer"
+            && current.pointer("/input/2/content/1").is_none()
+            && let Some(content) = released["input"][2]["content"].as_array_mut()
+            && content.len() == 2
+            && content[1]
+                == json!({
+                    "type": "input_text",
+                    "text": format!("<collaboration_mode>{default}</collaboration_mode>"),
+                })
+        {
+            content.pop();
+        }
         prefixes[0] = serde_json::to_string_pretty(&released)?;
     }
     assert_eq!(
         prefixes[0], prefixes[1],
-        "the default inference prefix differs from the released version; gate the change behind a default-off feature key"
+        "the inference prefix differs from the released version for identical catalog and inputs; gate the harness change behind a default-off feature key"
     );
     Ok(())
+}
+
+// #21097 replaces the eager question after exec and wait with one namespace hint.
+// Match the entire released schema (compact JSON with sorted object keys) and
+// the exact replacement together. Leave all other prefix bytes under comparison.
+fn accept_deferred_question_rollout(released: &mut Value, current: &mut Value, goals_hint: &Value) {
+    let hint = json!({
+        "type": "input_text",
+        "text": "<tools>\nDeferred tool namespaces:\n- goals: Tools in the goals namespace.\n- message_user: Ask the user questions.\n</tools>",
+    });
+    if current.pointer("/input/2/content/1") != Some(&hint)
+        || current["input"][2]["role"] != "developer"
+        || released["input"][0]["role"] != "developer"
+        || released["input"][0]["tools"][0]["name"] != "functions"
+    {
+        return;
+    }
+    let Some(tools) = released
+        .pointer_mut("/input/0/tools/0/tools")
+        .and_then(Value::as_array_mut)
+    else {
+        return;
+    };
+    let Some(mut question) = tools.get(2).cloned() else {
+        return;
+    };
+    question.sort_all_objects();
+    if format!("{:x}", Sha256::digest(question.to_string().as_bytes()))
+        != "d966b55e964da3155fb6956528a375b7cea02b3fc189086b7d9225f4d025fa6c"
+    {
+        return;
+    }
+    tools.remove(2);
+    current["input"][2]["content"][1] = goals_hint.clone();
 }
 
 // Accept the exact default-on shortlist expansion from #18296 while comparing with
@@ -154,15 +235,17 @@ fn accept_spawn_agent_shortlist_rollout(released: &mut Value, current: &Value) {
         return;
     };
     const OLD_MODELS: &str = r#"Available model overrides (optional; inherited parent model is preferred):
-- `gpt-6.1-sol`: Latest workhorse model for coding and everyday work. Reasoning efforts: low (default), medium, high, xhigh, max, ultra. Service tiers: priority.
-- `gpt-6-astra`: Frontier intelligence for the most demanding work. Reasoning efforts: low (default), medium, high, xhigh, max, ultra. Service tiers: priority.
-- `gpt-6-sol`: Previous generation workhorse model. Reasoning efforts: low, medium (default), high, xhigh, max, ultra. Service tiers: priority.
-- `gpt-6-luna`: Fast and affordable model for easier tasks. Reasoning efforts: low, medium (default), high, xhigh, max. Service tiers: priority.
-- `gpt-5.6-sol`: Older generation workhorse model. Reasoning efforts: low (default), medium, high, xhigh, max, ultra. Service tiers: priority.
+- `gpt-6.2-sol`: Fast, go-to model for coding and everyday work. Reasoning efforts: low (default), medium, high, xhigh, max, ultra. Service tiers: priority.
+- `gpt-6.2-astra`: Our most capable model for complex coding and professional work. Reasoning efforts: low (default), medium, high, xhigh, max, ultra. Service tiers: priority.
+- `gpt-6.1-terra`: Efficient model that excels at visual understanding and computer use. Reasoning efforts: low (default), medium, high, xhigh, max, ultra. Service tiers: priority.
+- `gpt-6.1-sol`: Previous generation model for coding and everyday work. Reasoning efforts: low (default), medium, high, xhigh, max, ultra. Service tiers: priority.
+- `gpt-6-astra`: Previous generation model for complex coding and professional work. Reasoning efforts: low (default), medium, high, xhigh, max, ultra. Service tiers: priority.
 "#;
-    const EXTRA_MODELS: &str = r#"- `gpt-6.1-terra`: GPT-6.1 Terra Codex model. Reasoning efforts: low (default), medium, high, xhigh, max, ultra. Service tiers: priority.
-- `gpt-5.6-terra`: Older balanced model for straightforward work. Reasoning efforts: low, medium (default), high, xhigh, max, ultra. Service tiers: priority.
-- `gpt-5.6-luna`: Older fast and efficient model. Reasoning efforts: low, medium (default), high, xhigh, max. Service tiers: priority.
+    const EXTRA_MODELS: &str = r#"- `gpt-6-sol`: Legacy model for coding and everyday work. Reasoning efforts: low, medium (default), high, xhigh, max, ultra. Service tiers: priority.
+- `gpt-6-luna`: Fast and affordable model for easier tasks. Reasoning efforts: low, medium (default), high, xhigh, max. Service tiers: priority.
+- `gpt-5.6-sol`: Legacy model for coding and everyday work. Reasoning efforts: low (default), medium, high, xhigh, max, ultra. Service tiers: priority.
+- `gpt-5.6-terra`: Legacy balanced model for agentic coding. Reasoning efforts: low, medium (default), high, xhigh, max, ultra. Service tiers: priority.
+- `gpt-5.6-luna`: Legacy fast model for simpler tasks. Reasoning efforts: low, medium (default), high, xhigh, max. Service tiers: priority.
 - `gpt-5.5`: Legacy coding model. Reasoning efforts: low, medium (default), high, xhigh. Service tiers: priority.
 "#;
     if old.matches(OLD_MODELS).count() != 1 {
@@ -243,6 +326,20 @@ fn accept_default_tool_description_rollouts(released: &mut Value, current: &Valu
     }
     if old.matches(OLD_LOGIN).count() == 1 {
         updated = updated.replace(OLD_LOGIN, new_login);
+    }
+    // Default goal deferral removes all three fenced declarations from exec.
+    let goals = [
+        "### `create_goal`\n",
+        "### `get_goal`\n",
+        "### `update_goal`\n",
+    ];
+    if goals.iter().all(|heading| {
+        updated.matches(*heading).count() == 1 && !current_description.contains(*heading)
+    }) {
+        updated = updated
+            .split_inclusive("\n```\n\n")
+            .filter(|section| !goals.iter().any(|heading| section.starts_with(*heading)))
+            .collect();
     }
     if current
         .pointer(TOOL)

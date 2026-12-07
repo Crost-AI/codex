@@ -19,6 +19,18 @@ pub(super) struct MouseSelection {
 }
 
 impl TextArea {
+    // Relabeling an atomic element only moves endpoints on or beyond its trailing edge.
+    pub(super) fn shift_selection_origin(&mut self, from: usize, delta: isize) {
+        if let Some(selection) = &mut self.mouse_selection {
+            for pos in [&mut selection.origin.start, &mut selection.origin.end] {
+                if *pos >= from {
+                    *pos = pos.saturating_add_signed(delta);
+                }
+            }
+            selection.pending_copy = None;
+        }
+    }
+
     pub(in crate::bottom_pane) fn defer_copy(&mut self, id: u64) {
         if let Some(range) = self.mouse_selection_range()
             && let Some(selection) = &mut self.mouse_selection
@@ -86,12 +98,12 @@ impl TextArea {
         if lines.len() <= height {
             return false;
         }
-        let scroll = state
-            .scroll
+        let baseline = self.effective_scroll(area, &lines, *state);
+        let scroll = baseline
             .saturating_add_signed(isize::from(rows))
             .min(lines.len() - height);
-        if scroll != state.scroll {
-            state.scroll = scroll;
+        state.scroll = scroll;
+        if scroll != baseline {
             state.manual_cursor = Some(self.cursor_pos);
         }
         true

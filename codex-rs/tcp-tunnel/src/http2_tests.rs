@@ -20,9 +20,21 @@ use tokio::net::TcpListener;
 use tokio::time::timeout;
 use tokio_rustls::TlsAcceptor;
 
-use super::connect_addresses as connect;
-use super::connect_through_proxy;
-use super::gateway_uri;
+use crate::tcp::gateway_uri;
+
+async fn connect(
+    target: &crate::ProxyTarget,
+    tls: Arc<rustls::ClientConfig>,
+    addresses: &[std::net::SocketAddr],
+) -> Result<(super::Sender, super::Connection)> {
+    let Connection::Http2(sender, connection) =
+        crate::tcp::connect_addresses(target, tls, addresses, crate::transport::Mode::Connect)
+            .await?
+    else {
+        anyhow::bail!("expected HTTP/2")
+    };
+    Ok((sender, *connection))
+}
 use crate::ProxyTarget;
 use crate::SetupError;
 use crate::transport::Connection;
@@ -96,8 +108,9 @@ async fn trusted_h2_requires_settings_and_certificate() -> Result<()> {
     .await?
 }
 
+/// Interactive tunnel responses must reach buffered writers before either side closes.
 #[tokio::test]
-async fn forwards_upload_before_response_and_rejects_before_upload() -> Result<()> {
+async fn forwards_interactive_data_and_rejects_before_upload() -> Result<()> {
     timeout(Duration::from_secs(15), async {
         for status in [200, 403] {
             let (server, client) = tls_configs()?;
@@ -121,6 +134,7 @@ async fn forwards_upload_before_response_and_rejects_before_upload() -> Result<(
                 let mut send = respond.send_response(Response::builder().status(status).body(())?, status != 200)?;
                 let handler = async move {
                     if status != 200 { return Ok::<_, anyhow::Error>(()); }
+                    send.send_data(Bytes::from_static(b"kex"), false)?;
                     let mut body = request.into_body();
                     let mut received = Vec::new();
                     while let Some(data) = body.data().await { let data = data?; received.extend_from_slice(&data); body.flow_control().release_capacity(data.len())?; }
@@ -142,9 +156,12 @@ async fn forwards_upload_before_response_and_rejects_before_upload() -> Result<(
             let (input, output) = tokio::io::split(socket);
             let relay = tokio::spawn(async move {
                 Connection::Http2(sender, Box::new(connection)).admit(request).await?
-                    .relay(input, output).await
+                    .relay(input, tokio::io::BufWriter::new(output)).await
             });
             if status == 200 {
+                let mut prompt = [0; 3];
+                local.read_exact(&mut prompt).await?;
+                assert_eq!(&prompt, b"kex");
                 let mut received = Vec::new();
                 local.write_all(&upload).await?; local.shutdown().await?; local.read_to_end(&mut received).await?;
                 assert_eq!(received.len(), download.len());
@@ -239,8 +256,16 @@ async fn proxy_only_egress_keeps_gateway_credentials_inside_tls() -> Result<()> 
             .build()
             .intercept(&uri)
             .unwrap();
-        let (sender, mut connection) =
-            connect_through_proxy(&target, Arc::new(client), uri, intercept).await?;
+        let Connection::Http2(sender, mut connection) = crate::tcp::connect(
+            &target,
+            &client,
+            Some((uri, intercept)),
+            crate::transport::Mode::Connect,
+        )
+        .await?
+        else {
+            anyhow::bail!("expected HTTP/2")
+        };
         let request =
             target.request(HeaderMap::new(), HeaderValue::from_static("Bearer fixture"))?;
         let result = tokio::select! {
