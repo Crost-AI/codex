@@ -27,7 +27,7 @@ pub(crate) use promote::PromoteToSharedTool;
 /// Tools contributed when memory is enabled and promotion is allowed.
 pub(crate) fn crost_memory_tools(
     runtime: Arc<CrostMemoryRuntime>,
-) -> Vec<Arc<dyn for<'call> ToolExecutor<ToolCall<'call>>>> {
+) -> Vec<Arc<dyn ToolExecutor>> {
     vec![Arc::new(PromoteToSharedTool::new(runtime))]
 }
 

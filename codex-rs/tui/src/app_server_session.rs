@@ -1335,7 +1335,8 @@ impl AppServerSession {
                 self.thread_params_mode(),
                 config.bypass_hook_trust,
                 choices,
-            ),
+            )
+            .with_channels_entries(&config.channels_entries),
             None => LaunchOverrides::for_session(config, self.thread_params_mode()),
         };
         let defaults_unavailable =
@@ -2646,7 +2647,8 @@ pub(crate) async fn start_thread_with_request_handle(
         thread_params_mode,
         config.bypass_hook_trust,
         &launch_choices,
-    );
+    )
+    .with_channels_entries(&config.channels_entries);
     launch.service_tier = service_tier_resolution::launch_service_tier(
         launch.service_tier.take(),
         local_settings.notices.fast_default_opt_out,
@@ -4900,6 +4902,39 @@ mod tests {
         assert_eq!(fork.permissions, None);
         assert_eq!(start.thread_source, Some(ThreadSource::User));
         assert_eq!(fork.thread_source, Some(ThreadSource::User));
+    }
+
+    // Crost: `--channels` opt-ins must reach the app-server on every launch path.
+    #[tokio::test]
+    async fn launch_overrides_forward_channels_entries() {
+        let temp_dir = tempfile::tempdir().expect("tempdir");
+        let mut config = build_config(&temp_dir).await;
+        assert_eq!(
+            LaunchOverrides::for_session(&config, ThreadParamsMode::Embedded).into_request(),
+            None
+        );
+        config.channels_entries = vec!["server:discord".to_string()];
+        let expected = Some(HashMap::from([(
+            "channels.entries".to_string(),
+            serde_json::json!(["server:discord"]),
+        )]));
+
+        assert_eq!(
+            LaunchOverrides::for_session(&config, ThreadParamsMode::Embedded).into_request(),
+            expected
+        );
+        assert_eq!(
+            LaunchOverrides::for_launch(
+                &config.config_layer_stack,
+                config.features.get(),
+                ThreadParamsMode::Embedded,
+                config.bypass_hook_trust,
+                &StartupLaunchChoices::default(),
+            )
+            .with_channels_entries(&config.channels_entries)
+            .into_request(),
+            expected
+        );
     }
 
     #[tokio::test]

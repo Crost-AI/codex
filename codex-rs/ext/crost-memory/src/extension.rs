@@ -14,7 +14,6 @@ use codex_extension_api::ExtensionFuture;
 use codex_extension_api::ExtensionRegistryBuilder;
 use codex_extension_api::ThreadLifecycleContributor;
 use codex_extension_api::ThreadStartInput;
-use codex_extension_api::ToolCall;
 use codex_extension_api::ToolContributor;
 use codex_extension_api::ToolExecutor;
 use codex_extension_api::TurnAbortInput;
@@ -113,9 +112,7 @@ fn runtime_for_turn(
     };
     let cwd = input
         .environments
-        .iter()
-        .find(|environment| environment.is_primary)
-        .or_else(|| input.environments.first())
+        .first()
         .map(|environment| environment.cwd.clone())?;
     match activate(&config.memory, cwd.to_path_buf().as_path(), &config.outbox_root) {
         Ok(next) => {
@@ -355,7 +352,7 @@ where
         &self,
         _session_store: &ExtensionData,
         thread_store: &ExtensionData,
-    ) -> Vec<Arc<dyn for<'call> ToolExecutor<ToolCall<'call>>>> {
+    ) -> Vec<Arc<dyn ToolExecutor>> {
         let Some(runtime) = thread_store
             .get::<CrostMemoryThreadState>()
             .and_then(|state| state.runtime())

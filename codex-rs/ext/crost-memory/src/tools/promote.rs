@@ -156,7 +156,7 @@ impl PromoteToSharedTool {
     }
 }
 
-impl<'call> ToolExecutor<ToolCall<'call>> for PromoteToSharedTool {
+impl ToolExecutor for PromoteToSharedTool {
     fn tool_name(&self) -> ToolName {
         crost_memory_tool_name(PROMOTE_TO_SHARED_TOOL_NAME)
     }
@@ -170,10 +170,7 @@ impl<'call> ToolExecutor<ToolCall<'call>> for PromoteToSharedTool {
         )
     }
 
-    fn handle<'a>(&'a self, call: ToolCall<'call>) -> ToolExecutorFuture<'a>
-    where
-        ToolCall<'call>: 'a,
-    {
+    fn handle<'a>(&'a self, call: ToolCall<'a>) -> ToolExecutorFuture<'a> {
         Box::pin(self.handle_call(call))
     }
 }

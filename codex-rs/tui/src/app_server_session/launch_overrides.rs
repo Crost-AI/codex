@@ -108,6 +108,16 @@ impl LaunchOverrides {
         }
     }
 
+    /// Crost: forward this session's channel opt-ins (`--channels` and
+    /// `[channels] entries`) to the app-server thread config.
+    pub(super) fn with_channels_entries(mut self, entries: &[String]) -> Self {
+        if !entries.is_empty() {
+            self.overrides
+                .insert("channels.entries".into(), serde_json::json!(entries));
+        }
+        self
+    }
+
     pub(super) fn into_request(mut self) -> Option<HashMap<String, serde_json::Value>> {
         if let Some(effort) = self.effort {
             self.overrides
@@ -142,7 +152,8 @@ impl LaunchOverrides {
             config.features.get(),
             mode,
             config.bypass_hook_trust,
-        );
+        )
+        .with_channels_entries(&config.channels_entries);
         launch.service_tier = config.service_tier.clone().map(Some);
         if mode.settings_owner() == super::ThreadSettingsOwner::Client {
             launch.model = config.model.clone();
