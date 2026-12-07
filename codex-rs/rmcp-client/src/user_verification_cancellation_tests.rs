@@ -671,6 +671,7 @@ async fn lifecycle_client() -> anyhow::Result<(
                 ClientConfig::default().with_protocol_version(ProtocolVersion::V_2025_06_18),
                 Some(LIFECYCLE_TIMEOUT),
                 Box::new(|_, _| Box::pin(async { anyhow::bail!("unexpected elicitation") })),
+                /*custom_notification_handler*/ None,
             ),
         )
     })

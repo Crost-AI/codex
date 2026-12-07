@@ -18,6 +18,7 @@ fn status(
         runtime_status: None,
         plugin_id: None,
         http_origin: None,
+        http_url: None,
         server_info: None,
         server_capabilities: None,
         tool_list_meta: None,

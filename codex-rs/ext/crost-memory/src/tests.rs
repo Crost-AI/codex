@@ -122,14 +122,13 @@ fn turn_input(cwd: &Path, text: &str) -> TurnInputContext<'static> {
     TurnInputContext {
         step_store: Box::leak(Box::new(ExtensionData::new("step"))),
         turn_id: "turn-1".to_string(),
-        user_input: vec![UserInput::Text {
+        user_input: Box::leak(Box::new([UserInput::Text {
             text: text.to_string(),
             text_elements: Vec::new(),
-        }],
+        }])),
         environments: vec![TurnInputEnvironment {
             environment_id: "local".to_string(),
             cwd: PathUri::from_abs_path(&abs),
-            is_primary: true,
             // Leaked so the context can be 'static; one small accessor per test.
             fs: Box::leak(Box::new(FileSystemEnvironmentAccessor::unrestricted(
                 &LOCAL_FS,

@@ -284,6 +284,7 @@ async fn board_tools_share_multi_agent_namespace(
                 rmcp::model::InitializeRequestParams::default(),
                 /*timeout*/ None,
                 Box::new(|_, _| Box::pin(async { anyhow::bail!("unexpected elicitation") })),
+                /*custom_notification_handler*/ None,
             )
             .await?;
         let text = format!("A notice from the detached {backend} board.");

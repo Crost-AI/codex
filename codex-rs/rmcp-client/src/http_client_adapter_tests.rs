@@ -1127,6 +1127,7 @@ async fn start_reply_404_fixture(config: Reply404FixtureConfig) -> anyhow::Resul
                     Ok(response)
                 })
             }),
+            /*custom_notification_handler*/ None,
         )
         .await?;
     let parent_timeout = if config.saturated_queue {
